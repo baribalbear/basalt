@@ -27,6 +27,7 @@ struct DevTensor {
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
 constexpr int kMaxWindow = 8;   // rows of a decode window, and of one expert group
+constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residual streams and the experts' pairs)
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
 
@@ -71,6 +72,8 @@ public:
     std::shared_ptr<void>& forward_scratch() const { return scratch_; }
     const model::LoadRequest& flags() const { return flags_; }
     const std::string& path() const { return path_; }
+    /// The pack, opened read-only through the file cache.
+    int fd() const { return fd_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     int device() const { return device_; }
     /// --kv fp8: the sparse layers' latent rows as FP8 (default fp16).
