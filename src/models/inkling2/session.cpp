@@ -44,9 +44,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -62,6 +66,37 @@ namespace bk = basalt::kernels;
 // A card with less L2 than this loses more to the guessed experts' prefetch (it evicts the core layers' attention and
 // projection working set from L2) than the prefetch saves; such a card leaves the guess out.
 constexpr int kGuessPrefetchMinL2 = 64 << 20;
+
+// Fork addition. BASALT_EXPERT_TALLY=FILE: the session's running decode lookups per (layer, expert), rewritten whole at
+// each request's start and end as "layer expert count" lines, so a killed engine still leaves the last request's counts.
+// They are the input of a workload's own expert profile (--expert-profile). Unset or empty: nothing is written.
+const char* tally_path() {
+    static const char* const path = [] {
+        const char* p = std::getenv("BASALT_EXPERT_TALLY");
+        return p && *p ? p : nullptr;
+    }();
+    return path;
+}
+
+void write_tally(const std::vector<uint32_t>& t, int n_expert) {
+    const char* path = tally_path();
+    if (!path || t.empty() || n_expert <= 0) return;
+    static std::mutex mu;   // the status console reads the counts from its own thread
+    const std::lock_guard<std::mutex> lock(mu);
+    static bool warned = false;
+    const std::string tmp = std::string(path) + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "w");
+    bool ok = f != nullptr;
+    for (size_t i = 0; ok && i < t.size(); ++i)
+        ok = std::fprintf(f, "%d %d %u\n", (int) (i / (size_t) n_expert), (int) (i % (size_t) n_expert), (unsigned) t[i]) > 0;
+    if (f && std::fclose(f) != 0) ok = false;
+    std::error_code ec;
+    if (ok) std::filesystem::rename(tmp, path, ec);
+    if ((!ok || ec) && !warned) {
+        warned = true;
+        basalt::log::warn("basalt inkling2", "BASALT_EXPERT_TALLY: cannot write %s", path);
+    }
+}
 
 bool guess_prefetch_fits(int device) {
     int l2 = 0;
@@ -1371,6 +1406,7 @@ public:
     ExpertCounts expert_counts() const override {
         if (!m_.has_spill() || !ex_tally_) return {lookups_, lookups_, 0, 0};
         if (!refresh_tally()) return {lookups_, lookups_, 0, 0};
+        write_tally(tally_h_, g_.n_expert);   // fork addition: BASALT_EXPERT_TALLY
         uint64_t loan = 0;
         const CardShare sh = lookup_share(tally_h_, loan);
         return {(int64_t) (sh.card + sh.peer), (int64_t) sh.all, 0, 0};
