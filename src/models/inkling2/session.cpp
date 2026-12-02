@@ -1523,10 +1523,16 @@ public:
     ExpertCounts expert_counts() const override {
         if (!m_.has_spill() || !ex_tally_) return {lookups_, lookups_, 0, 0};
         if (!refresh_tally()) return {lookups_, lookups_, 0, 0};
-        write_tally(tally_h_, g_.n_expert);   // fork addition: BASALT_EXPERT_TALLY
         uint64_t loan = 0;
         const CardShare sh = lookup_share(tally_h_, loan);
         return {(int64_t) (sh.card + sh.peer), (int64_t) sh.all, 0, 0};
+    }
+    // Fork addition: BASALT_EXPERT_TALLY, written only at a request's start and end (the server's decode_stats_begin and
+    // done_counts), not from expert_counts(), which the console's stats also call every decode window.
+    void expert_tally_write() override {
+        if (!tally_path() || !m_.has_spill() || !ex_tally_) return;
+        if (!refresh_tally()) return;
+        write_tally(tally_h_, g_.n_expert);
     }
     std::vector<CardExperts> experts_by_card() const override {
         std::vector<CardExperts> out;   // each card its layers' (the layer split spills none)
