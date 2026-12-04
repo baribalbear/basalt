@@ -283,8 +283,6 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     // (signed: below the reserve and the headroom the shrink frees the shortfall as well as the grow)
     int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - headroom;
     if (!shrink && add > room) { e.clear(); return false; }
-    // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
-    if (add > room && xcache.segmented() && !kv_drain(e)) return false;
     // fork addition (v0.6.2-main10): the driver hands back less than the cache unmaps (the KV map and its state take a
     // little more than the prediction too), so a shrink of exactly `add - room` left fits 3-50 MiB short ("no room").
     // Shrink by a margin more, and once more by what is still missing if that is not enough.
@@ -324,6 +322,14 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
             cells = best;
             add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         }
+    }
+    // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail).
+    // fork fix (v0.6.2-main13): drain only once a shrink will really happen. Draining before the floor check made a grow
+    // the floor refuses anyway wait on the work in flight first, and one dflash2 run hung there with nothing logged.
+    if (add > room && xcache.segmented()) {
+        basalt::log::info("basalt serve", "elastic KV: +%lld MiB short, draining before the expert cache shrinks",
+                          (long long) ((add - room) >> 20));
+        if (!kv_drain(e)) return false;
     }
     // whole tail segments: everything from the first one at or past `keep` goes
     auto shrink_to = [&](int64_t keep) -> bool {
