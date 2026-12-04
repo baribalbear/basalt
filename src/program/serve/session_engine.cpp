@@ -783,7 +783,6 @@ public:
     void decode_stats_begin() {
         // the request begins: the baseline its expert counts are read against
         counts0_ = rt_.session().expert_counts();
-        rt_.session().expert_tally_write();   // fork addition: BASALT_EXPERT_TALLY at the request's start
         draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
         if (draft_log_ != nullptr) {
             std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
@@ -1049,7 +1048,6 @@ private:
     bool turn_checkpoint_at_last_token() const override { return true; }
     DoneCounts done_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
-        rt_.session().expert_tally_write();   // fork addition: BASALT_EXPERT_TALLY at the request's end
         DoneCounts dc;
         dc.hits = c.hits - counts0_.hits;
         dc.lookups = c.lookups - counts0_.lookups;
