@@ -285,10 +285,15 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     if (!shrink && add > room) { e.clear(); return false; }
     // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
     if (add > room && xcache.segmented() && !kv_drain(e)) return false;
+    // fork addition (v0.6.2-main10): the driver hands back less than the cache unmaps (the KV map and its state take a
+    // little more than the prediction too), so a shrink of exactly `add - room` left fits 3-50 MiB short ("no room").
+    // Shrink by a margin more, and once more by what is still missing if that is not enough.
+    const int64_t kv_gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    const int64_t kv_margin = std::max<int64_t>(int64_t(64) << 20, 4 * kv_gran);
     if (add > room && xcache.segmented()) {
-        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t gran = kv_gran;
         auto keep_for = [&](int64_t a) {
-            return std::max<int64_t>(0, (xcache.mapped_bytes() - (a - room)) / gran * gran);
+            return std::max<int64_t>(0, (xcache.mapped_bytes() - (a - room + kv_margin)) / gran * gran);
         };
         const int64_t floor = cache_floor_slots();
         auto leaves_floor = [&](int64_t c) {
@@ -320,10 +325,8 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
             add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         }
     }
-    if (add > room && xcache.segmented()) {
-        // whole tail segments: everything from the first one at or past `keep` goes
-        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-        const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
+    // whole tail segments: everything from the first one at or past `keep` goes
+    auto shrink_to = [&](int64_t keep) -> bool {
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xcache.shrink(keep, e)) return false;
         const int64_t live = xcache.slots();
@@ -339,11 +342,31 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
         // are left to the adaptive rounds
         if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
-    }
-    {   // what the shrink freed, against what the grow needs: a cache that cannot give more leaves the request short of room
+        return true;
+    };
+    auto left_now = [&]() -> int64_t {
         size_t fa = 0, ta = 0;
         basalt::core::gpu_mem_info(&fa, &ta);
-        const int64_t left = std::max<int64_t>(0, (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - headroom);
+        return std::max<int64_t>(0, (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - headroom);
+    };
+    const bool shrunk = add > room && xcache.segmented();   // (kv_drain ran above: the tail may go)
+    if (shrunk) {
+        const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room + kv_margin)) / kv_gran * kv_gran);
+        if (!shrink_to(keep)) return false;
+    }
+    if (shrunk) {   // fork addition: still short (the driver kept some of it): one more shrink, floor permitting
+        const int64_t short_by = add - left_now();
+        if (short_by > 0) {
+            const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (short_by + kv_margin)) / kv_gran * kv_gran);
+            if (keep < xcache.mapped_bytes() && xcache.slots_after_shrink(keep) >= cache_floor_slots()) {
+                basalt::log::info("basalt serve", "elastic KV: %lld MiB short after the shrink, shrinking %lld MiB more",
+                                  (long long) (short_by >> 20), (long long) ((xcache.mapped_bytes() - keep) >> 20));
+                if (!shrink_to(keep)) return false;
+            }
+        }
+    }
+    {   // what the shrink freed, against what the grow needs: a cache that cannot give more leaves the request short of room
+        const int64_t left = left_now();
         if (add > left) {
             kv_short = true;
             e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use (" +
