@@ -17,6 +17,9 @@ Routed experts are rounded to NVFP4 with Model Optimizer's rule, dense projectio
 Q8_0; the vision tower and the MTP drafter (Q2_0 experts) are included. RadixArk's NVFP4 checkpoint
 ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) converts with
 the same command and keeps its expert codes and scales; it scores closer to BF16 ([precision](../precision/qwen4-35b-a3b.md)).
+Qwen's own FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8): block FP8 experts with
+one scale per 128 x 128 block, everything else BF16) converts with the same command too: each expert matrix is dequantized
+and rounded to NVFP4 once, and `meta.checkpoint` names the source as block FP8.
 
 ## Architecture
 
@@ -56,7 +59,9 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
 ## Drafting
 
 On by default with the pack's MTP drafter (`--spec` default 8; `--spec 0` turns it off). Greedy output is bitwise the same
-with drafting on or off.
+with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
+`mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
+lacks, instead of the whole 248,320-row head. A pack converted without it drafts over the whole head and is slower.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16) joins a pack as its `dflash2` section and runs with `--drafter dflash2` (`--drafter mtp` is the default):
@@ -66,8 +71,8 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 ```
 
 It reads the stream mean of five completed target layers and drafts a causal block of 7 tokens in one pass, its
-selector picking the path through the target head's top 16 candidates. With thinking on it keeps more drafts than the MTP
-and decodes faster; on chat without thinking the MTP keeps more, so the MTP stays the default. It runs on one card
+selector picking the path through the target head's top 16 candidates. With thinking on it decodes a little faster than the
+MTP; on chat without thinking the MTP keeps more, so the MTP stays the default. It runs on one card
 (no layer split).
 
 ## Speed
@@ -76,18 +81,18 @@ RTX 5090 at 400 W, `--kv int8`, `--max-context 262144`, one request at a time (`
 
 | Test | MTP on (`--spec 8`) | MTP off (`--spec 0`) | DFlash 2 (`--drafter dflash2`) | Qwen3.6-35B-A3B, MTP on |
 | --- | ---: | ---: | ---: | ---: |
-| Decode, conversation | 357 | 270 | 325 | 588 |
-| Decode, structured output | 523 | 275 | 363 | 1,058 |
-| Decode, prose | 306 | 268 | 269 | 553 |
+| Decode, conversation | 454 | 310 | 386 | 588 |
+| Decode, structured output | 663 | 319 | 398 | 1,058 |
+| Decode, prose | 396 | 309 | 309 | 553 |
 | Prompt read, 16K tokens | 16,390 | | | 25,645 |
 
-Draft acceptance with MTP on: 65% conversation (2.0 tokens a window), 68% structured output (3.8), 59% prose (1.6).
+Draft acceptance with MTP on: 67% conversation (2.0 tokens a window), 69% structured output (3.7), 57% prose (1.6).
 
 Concurrent greedy requests of 256 tokens, aggregate tok/s:
 
 | Requests | 1 | 8 | 32 | 64 |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 332 | 827 | 1,027 | 1,034 |
+| Qwen4-35B-A3B | 417 | 924 | 1,278 | 1,281 |
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
-On the RTX 5060 Ti alone: 104 tok/s conversation, 139 structured output, 100 prose.
+On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
