@@ -165,10 +165,13 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         (void) peer_released();
         return false;
     }
+    progress_at("verify batch: waiting on the previous window's event", (int64_t) R);
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    progress_at("verify batch: launching the graph", (int64_t) R);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
+    progress_at("verify batch: graph launched", (int64_t) R);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);

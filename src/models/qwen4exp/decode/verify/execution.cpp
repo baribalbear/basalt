@@ -143,6 +143,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     dev.stamp(5);
     if (next_ == nullptr && dev.on) { dev.next_window(); dev.record(DecodeEvents::kVerifyPre, cs_); }
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    progress_at("verify window: waiting on the previous window's event", (int64_t) T);
     // an async commit still running: the window's first node waits for it once the commit's begin kernel has run (the
     // device then knows the epoch); if that does not happen within moments, the window follows the commit on the device
     if (!finisher_on() || (commit_pending_ && !commit_begun()))
@@ -160,7 +161,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
+    progress_at("verify window: launching the graph", (int64_t) T);
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    progress_at("verify window: graph launched", (int64_t) T);
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
