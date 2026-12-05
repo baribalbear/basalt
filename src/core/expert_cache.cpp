@@ -227,6 +227,14 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
     return slots_within(kept);
 }
 
+int64_t ExpertCache::keep_freeing(int64_t free_bytes) const {
+    const int64_t target = mapped_bytes() - std::max<int64_t>(free_bytes, 0);
+    if (target <= 0 || segs_.empty()) return 0;
+    int64_t keep = 0;   // the last mapped segment start at or below `target`
+    for (int64_t i = 0; i < mapped_segs_ && seg_off_[(size_t) i] <= target; ++i) keep = seg_off_[(size_t) i];
+    return keep;
+}
+
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";

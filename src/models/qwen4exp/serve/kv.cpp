@@ -287,12 +287,14 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     // little more than the prediction too), so a shrink of exactly `add - room` left fits 3-50 MiB short ("no room").
     // Shrink by a margin more, and once more by what is still missing if that is not enough.
     const int64_t kv_gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    // fork fix (v0.6.2-main15): plus one growth step (4096 cells more), so the next grow does not shrink again at once
+    // and the cache gives what it gives in one pass
+    const int64_t kv_step = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(
+                                                      s, std::min<int64_t>(cells + 4096, s.max_cells)) - add);
     const int64_t kv_margin = std::max<int64_t>(int64_t(64) << 20, 4 * kv_gran);
     if (add > room && xcache.segmented()) {
-        const int64_t gran = kv_gran;
-        auto keep_for = [&](int64_t a) {
-            return std::max<int64_t>(0, (xcache.mapped_bytes() - (a - room + kv_margin)) / gran * gran);
-        };
+        // (on a segment boundary: shrink keeps the segment a keep falls inside, and freed nothing then)
+        auto keep_for = [&](int64_t a) { return xcache.keep_freeing(a - room + kv_margin); };
         const int64_t floor = cache_floor_slots();
         auto leaves_floor = [&](int64_t c) {
             const int64_t a = (int64_t) basalt::core::session_kv_grow_bytes(s, c);
@@ -353,36 +355,53 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     auto left_now = [&]() -> int64_t {
         size_t fa = 0, ta = 0;
         basalt::core::gpu_mem_info(&fa, &ta);
-        return std::max<int64_t>(0, (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - headroom);
+        // fork fix (v0.6.2-main15): the pool's allowed VRAM read again (the shrink relends the prompt loan, which moves
+        // the window graphs' room), not the headroom from before the shrink
+        return std::max<int64_t>(0, (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
     };
-    const bool shrunk = add > room && xcache.segmented();   // (kv_drain ran above: the tail may go)
-    if (shrunk) {
-        const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room + kv_margin)) / kv_gran * kv_gran);
-        if (!shrink_to(keep)) return false;
-    }
-    if (shrunk) {   // fork addition: still short (the driver kept some of it): one more shrink, floor permitting
-        const int64_t short_by = add - left_now();
-        if (short_by > 0) {
-            const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (short_by + kv_margin)) / kv_gran * kv_gran);
-            if (keep < xcache.mapped_bytes() && xcache.slots_after_shrink(keep) >= cache_floor_slots()) {
+    // fork fix (v0.6.2-main15): shrink by the shortfall plus one growth step on segment boundaries (a keep inside a
+    // segment kept it: "shrinking 76 MiB more" freed nothing and the check after it read the same 29 MiB), and shrink
+    // again while still short and above the floor - "no room" only once the cache is at its floor
+    const int64_t floor_slots = cache_floor_slots();
+    auto ceiling_msg = [&](int64_t left) {
+        const int64_t max_pos = std::max<int64_t>(had, kv_ceiling());
+        e = "elastic KV: the context stops at " + std::to_string(max_pos) + " positions on this card: " +
+            std::to_string(cells) + " cells need +" + std::to_string(add >> 20) + " MiB, " + std::to_string(left >> 20) +
+            " MiB left above the reserve, the expert cache at " + std::to_string(xcache.slots()) + " slots (floor " +
+            std::to_string(floor_slots) + ")";
+    };
+    if (add > room && xcache.segmented()) {   // (kv_drain ran above: the tail may go)
+        for (int pass = 0; pass < 8; ++pass) {
+            const int64_t left = left_now();
+            const int64_t short_by = add - left;
+            if (short_by <= 0) break;
+            int64_t keep = xcache.keep_freeing(short_by + kv_margin + kv_step);
+            if (xcache.slots_after_shrink(keep) < floor_slots) keep = xcache.keep_freeing(short_by + kv_margin);
+            if (xcache.slots_after_shrink(keep) < floor_slots) keep = xcache.keep_freeing(short_by);
+            if (keep >= xcache.mapped_bytes() || xcache.slots_after_shrink(keep) < floor_slots) break;   // at the floor
+            if (pass > 0)
                 basalt::log::info("basalt serve", "elastic KV: %lld MiB short after the shrink, shrinking %lld MiB more",
                                   (long long) (short_by >> 20), (long long) ((xcache.mapped_bytes() - keep) >> 20));
-                if (!shrink_to(keep)) return false;
-            }
+            if (!shrink_to(keep)) return false;
         }
     }
-    {   // what the shrink freed, against what the grow needs: a cache that cannot give more leaves the request short of room
+    {   // what the shrink freed, against what the grow needs: a cache at its floor leaves the request short of room
         const int64_t left = left_now();
         if (add > left) {
             kv_short = true;
-            e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use (" +
-                std::to_string(left >> 20) + " MiB left above the reserve and the window graphs' room)";
+            ceiling_msg(left);
             return false;
         }
     }
     if (!basalt::core::session_kv_map(s, cells, e)) {
+        // fork fix (v0.6.2-main15): the arenas mapped before the one that failed keep their new extents, which the cell
+        // count (the smallest arena's) never shows: each retry then had that much less and stopped ~4K positions earlier
+        std::string ue;
+        if (had >= 0 && !basalt::core::session_kv_unmap(s, had, ue))
+            basalt::log::warn("basalt serve", "elastic KV: releasing a failed grow's KV: %s", ue.c_str());
         kv_short = e.rfind(basalt::core::kKvNoVram, 0) == 0;   // no VRAM beyond the prediction: the request waits for room, as a refused fit
-        e = "elastic KV: " + e;
+        if (kv_short) ceiling_msg(left_now());
+        else e = "elastic KV: " + e;
         return false;
     }
     ++kv_moves;
