@@ -160,10 +160,6 @@ public:
     bool shrink(int64_t keep_bytes, std::string& err);
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
-    /// fork addition (v0.6.2-main15): the `keep_bytes` on a segment boundary that makes `shrink` free at least
-    /// `free_bytes` (0 when the whole mapped cache is not enough).  `shrink` keeps a segment `keep_bytes` falls inside,
-    /// so a keep computed as `mapped_bytes() - free_bytes` can free a segment less than asked, or nothing.
-    int64_t keep_freeing(int64_t free_bytes) const;
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
