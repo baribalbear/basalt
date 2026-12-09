@@ -1114,8 +1114,10 @@ class ProcessEngine:
         gp = gprompt_key(sampling.get(GPROMPT_KEY)) if gram else ""
         reply = sampling.get(REPLY_KEY)
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
+        sf_mode = sampling.get("script_filter")
+        sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk") else ""
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
-            + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY))
+            + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -1683,21 +1685,23 @@ class ProcessEngine:
                                     # a request not yet entitled to ask for room holds no place in the slot line
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
-                                            ticket = self.admission.join()
+                                            ticket = self.admission.join(session if pin_session else None)
                                     elif ticket is not None:
                                         self.admission.leave(ticket)
                                         ticket = None
                                     cur_meets = meets()
                                     slot = self.pick_slot(cur_meets, size(), session, pin_session)
-                                    if (ticket is not None and slot is not None
-                                            and self.admission.may_go(ticket)):
-                                        self.slot_busy[slot] = True
-                                        self.claim_slot(slot, session)
-                                        slot_gen = self.gen
-                                        self.admission.leave(ticket)
-                                        ticket = None
-                                        self.slot_cv.notify_all()
-                                        break
+                                    if ticket is not None and slot is not None:
+                                        busy_sessions = {self.slot_owner[b] for b in self.slot_order
+                                                         if self.slot_busy[b] and b in self.slot_owner}
+                                        if self.admission.may_go(ticket, busy_sessions):
+                                            self.slot_busy[slot] = True
+                                            self.claim_slot(slot, session)
+                                            slot_gen = self.gen
+                                            self.admission.leave(ticket)
+                                            ticket = None
+                                            self.slot_cv.notify_all()
+                                            break
                                     slot = None
                                     if holding:
                                         # never wait for a slot holding the control lines: a read that gave way
