@@ -299,7 +299,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 132;
         return true;
-    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
+    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row of 160 (Flash-Next); a tensor's own width: tensor_block_geometry()
         elems = 160;
         bytes = 2 + 20 * (int) (t - 180);
         return true;
@@ -629,11 +629,25 @@ private:
     std::map<std::string, MetaValue> meta_;
 };
 
+// A tensor's block geometry: block_geometry() of its type, except that an EXL3 n-gram row (types 181-188) is one
+// block of the tensor's own row width, shape[0] values (160 for Flash-Next, 128 for Qwen4-35B-A3B): an fp16 scale
+// and a ring of shape[0] steps of K bits, 2 + shape[0] K / 8 bytes, in whole uint16 words.
+inline bool tensor_block_geometry(const TensorInfo& t, int& elems, int& bytes) {
+    if (t.type >= 181 && t.type <= 188) {
+        const uint64_t k = t.type - 180;
+        if (t.shape.empty() || t.shape[0] == 0 || t.shape[0] > 4096 || (t.shape[0] * k) % 16 != 0) return false;
+        elems = (int) t.shape[0];
+        bytes = (int) (2 + t.shape[0] * k / 8);
+        return true;
+    }
+    return block_geometry(t.type, elems, bytes);
+}
+
 // Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
 // blocks, or the count overflows.
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+    if (t.shape.empty() || !tensor_block_geometry(t, be, bb) || t.shape[0] % (uint64_t) be) return 0;
     uint64_t elements = 1;
     for (uint64_t d : t.shape) {
         if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
