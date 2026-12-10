@@ -69,16 +69,16 @@ NG_KV = {"general.architecture": "m", "m.ple.head_offsets": NG_OFFSETS, "m.ple.h
 
 
 def make_ngram(path: Path, k=3, shard_rows=(12, 12, 7), gap=False, offsets=None, fmt="exl3_ngram_trellis",
-               bias_value=None, cut=0, scale_bits=None, md=None):
-    """An n-gram table file of the given shards; returns (rows uint16 [n, 1 + 10 k], bias fp16 [16, 160]).
+               bias_value=None, cut=0, scale_bits=None, md=None, dim=X.NGRAM_DIM):
+    """An n-gram table file of the given shards; returns (rows uint16 [n, 1 + dim k / 16], bias fp16 [16, dim]).
     `cut` drops that many bytes of the last tensor's data while its header still claims them; `scale_bits` is the fp16
     scale of row 5, `md` entries replace the file's __metadata__."""
     rng = np.random.default_rng(11)
     stem = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
-    bias = (rng.standard_normal((E.NGRAM_HEADS, X.NGRAM_DIM)) * 0.01).astype("<f2")
+    bias = (rng.standard_normal((E.NGRAM_HEADS, dim)) * 0.01).astype("<f2")
     if bias_value is not None:
         bias[3, 5] = bias_value
-    rows = rng.integers(0, 65536, size=(sum(shard_rows), 1 + 10 * k), dtype=np.uint16)
+    rows = rng.integers(0, 65536, size=(sum(shard_rows), 1 + dim * k // 16), dtype=np.uint16)
     rows[:, 0] = 0x3800 + rows[:, 0] % 0x400   # finite scales
     if scale_bits is not None:
         rows[5, 0] = scale_bits
@@ -96,7 +96,7 @@ def make_ngram(path: Path, k=3, shard_rows=(12, 12, 7), gap=False, offsets=None,
     raw = path.read_bytes()
     n = int.from_bytes(raw[:8], "little")
     head = json.loads(raw[8:8 + n])
-    head["__metadata__"] = {"format": fmt, "codebook": "mul1", "row_dim": "160", "K": str(k), "rows": str(sum(shard_rows)),
+    head["__metadata__"] = {"format": fmt, "codebook": "mul1", "row_dim": str(dim), "K": str(k), "rows": str(sum(shard_rows)),
                             **(md or {})}
     hb = json.dumps(head).encode()
     path.write_bytes(len(hb).to_bytes(8, "little") + hb + raw[8 + n:])
@@ -124,18 +124,34 @@ class NgramTableTest(unittest.TestCase):
     def test_every_bitrate_is_a_row_type(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
-            for k in range(1, 9):
-                make_ngram(p, k=k)
-                ng = E.NgramTable(p, NG_KV, NG_ROWS)
-                self.assertEqual((ng.type_id, ng.row_bytes), (180 + k, 2 + 20 * k))
+            for dim in (128, 160):   # Qwen4-35B-A3B's rows (n_embd 2048 / 16 heads), Flash-Next's
+                for k in range(1, 9):
+                    make_ngram(p, k=k, dim=dim)
+                    ng = E.NgramTable(p, NG_KV, NG_ROWS, dim)
+                    self.assertEqual((ng.k, ng.type_id, ng.row_bytes), (k, 180 + k, 2 + dim * k // 8), f"dim {dim} K {k}")
 
-    def test_a_table_of_another_row_width_names_the_flag_that_skips_it(self):
-        # Qwen4-35B-A3B's table is 128 values a row (n_embd 2048 / 16); the engine's EXL3R_<K> rows are 160
+    def test_a_table_of_128_values_a_row(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
+            rows, bias = make_ngram(p, k=6, dim=128)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS, 128)
+            self.assertEqual((ng.k, ng.rows, ng.row_bytes, ng.type_id, ng.type_name), (6, NG_ROWS, 98, 186, "EXL3R_6"))
+            part = ng.part()
+            self.assertEqual((part.size, b"".join(part.chunks)), (rows.nbytes, rows.tobytes()))
+            self.assertEqual((ng.bias, ng.bias_shape), (bias.tobytes(), [128, 16]))
+
+    def test_a_table_of_another_row_width_names_the_flag_that_skips_it(self):
+        # the file's rows must be as wide as the pack's table: 128 for Qwen4-35B-A3B, 160 for Flash-Next
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            for file_dim, pack_dim in ((128, 160), (160, 128)):
+                make_ngram(p, k=3, dim=file_dim)
+                with self.assertRaisesRegex(S.ConvertError, f"rows of {file_dim} values.*rows of {pack_dim}.*--ngram-from-base"):
+                    E.NgramTable(p, NG_KV, NG_ROWS, pack_dim)
+            # metadata that says 128 over a bias and rows of 160 is caught by the bias's shape
             make_ngram(p, k=3, md={"row_dim": "128"})
-            with self.assertRaisesRegex(S.ConvertError, "rows of 128 values.*--ngram-from-base"):
-                E.NgramTable(p, NG_KV, NG_ROWS)
+            with self.assertRaisesRegex(S.ConvertError, r"F16 \[16, 128\] tensor \*\.head_bias"):
+                E.NgramTable(p, NG_KV, NG_ROWS, 128)
 
     def test_other_tables_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

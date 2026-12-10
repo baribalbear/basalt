@@ -172,25 +172,28 @@ def embedding_rows(rows: np.ndarray, signs: np.ndarray) -> np.ndarray:
     return v.reshape(rows.shape[0], groups * RING).astype(np.float32)
 
 
-NGRAM_DIM = 160
+NGRAM_DIM = 160   # Flash-Next's row width; Qwen4-35B-A3B's is 128 (n_embd 2048 / 16 heads)
 
 
-def ngram_bits(words: int) -> int:
-    """K of an n-gram row of `words` uint16."""
-    if (words - 1) % 10 or not 1 <= (words - 1) // 10 <= 8:
-        raise Exl3Error(f"n-gram rows of {words} uint16 are not a scale and a ring of {NGRAM_DIM} values")
-    return (words - 1) // 10
+def ngram_bits(words: int, dim: int = NGRAM_DIM) -> int:
+    """K of an n-gram row of `words` uint16: an fp16 scale, then a ring of `dim` values of K bits (1 + dim K / 16)."""
+    if dim <= 0 or dim % 32:
+        raise Exl3Error(f"n-gram rows of {dim} values: the width must be a positive multiple of 32")
+    k, rem = divmod(16 * (words - 1), dim)
+    if rem or not 1 <= k <= 8:
+        raise Exl3Error(f"n-gram rows of {words} uint16 are not an fp16 scale and a ring of {dim} values of 1 .. 8 bits")
+    return k
 
 
-def ngram_rows(rows: np.ndarray, bias: np.ndarray | None = None) -> np.ndarray:
-    """N-gram rows, uint16 [n, 1 + 10 K] (an fp16 scale, then a ring of 160 steps of K bits) -> float32 [n, 160]:
-    codebook value * scale, plus `bias` (float32 [n, 160] or [160], each row's head's) when given."""
+def ngram_rows(rows: np.ndarray, bias: np.ndarray | None = None, dim: int = NGRAM_DIM) -> np.ndarray:
+    """N-gram rows, uint16 [n, 1 + dim K / 16] (an fp16 scale, then a ring of `dim` steps of K bits) -> float32
+    [n, dim]: codebook value * scale, plus `bias` (float32 [n, dim] or [dim], each row's head's) when given."""
     r = np.ascontiguousarray(rows).view("<u2")
-    k = ngram_bits(r.shape[1])
+    k = ngram_bits(r.shape[1], dim)
     scale = r[:, 0].copy().view("<f2").astype(np.float32)
     stream = r[:, 1:].astype(np.int64)
     words = stream.shape[1]
-    bit = np.arange(NGRAM_DIM) * k
+    bit = np.arange(dim) * k
     window = stream[:, bit >> 4] | (stream[:, ((bit >> 4) + 1) % words] << 16)
     sym = (window >> (bit & 15)) & ((1 << k) - 1)
     st = np.zeros_like(sym)

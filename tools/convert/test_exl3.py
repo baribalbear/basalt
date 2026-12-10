@@ -115,27 +115,34 @@ class Exl3Test(unittest.TestCase):
 
     def test_ngram_rows_are_scaled_rings_plus_a_bias(self):
         rng = np.random.default_rng(4)
-        for k in range(1, 9):
-            n = 5
-            sym = rng.integers(0, 1 << k, size=(n, X.NGRAM_DIM))
-            scale = (rng.random(n) * 0.05 + 0.01).astype(np.float16)
-            bias = (rng.standard_normal((n, X.NGRAM_DIM)) * 0.01).astype(np.float16)
-            rows = np.zeros((n, 1 + 10 * k), np.uint16)
-            rows[:, 0] = scale.view(np.uint16)
-            for i in range(X.NGRAM_DIM):
-                for b in range(k):
-                    bit = i * k + b
-                    rows[:, 1 + bit // 16] |= (((sym[:, i] >> b) & 1) << (bit % 16)).astype(np.uint16)
-            want = np.empty((n, X.NGRAM_DIM), np.float32)
-            for i in range(X.NGRAM_DIM):
-                st = np.zeros(n, np.int64)
-                for j in range((15 + k) // k):
-                    st |= sym[:, (i - j) % X.NGRAM_DIM] << (j * k)
-                want[:, i] = X.mul1_table()[st & 0xFFFF].astype(np.float32) * scale.astype(np.float32)
-            self.assertTrue(np.array_equal(X.ngram_rows(rows), want), f"K {k}")
-            self.assertTrue(np.array_equal(X.ngram_rows(rows, bias), want + bias.astype(np.float32)), f"K {k}")
+        for dim in (128, 160):   # Qwen4-35B-A3B's rows, Flash-Next's
+            for k in range(1, 9):
+                n = 5
+                sym = rng.integers(0, 1 << k, size=(n, dim))
+                scale = (rng.random(n) * 0.05 + 0.01).astype(np.float16)
+                bias = (rng.standard_normal((n, dim)) * 0.01).astype(np.float16)
+                rows = np.zeros((n, 1 + dim * k // 16), np.uint16)
+                rows[:, 0] = scale.view(np.uint16)
+                for i in range(dim):
+                    for b in range(k):
+                        bit = i * k + b
+                        rows[:, 1 + bit // 16] |= (((sym[:, i] >> b) & 1) << (bit % 16)).astype(np.uint16)
+                want = np.empty((n, dim), np.float32)
+                for i in range(dim):
+                    st = np.zeros(n, np.int64)
+                    for j in range((15 + k) // k):
+                        st |= sym[:, (i - j) % dim] << (j * k)
+                    want[:, i] = X.mul1_table()[st & 0xFFFF].astype(np.float32) * scale.astype(np.float32)
+                self.assertEqual(X.ngram_bits(rows.shape[1], dim), k, f"dim {dim} K {k}")
+                self.assertTrue(np.array_equal(X.ngram_rows(rows, dim=dim), want), f"dim {dim} K {k}")
+                self.assertTrue(np.array_equal(X.ngram_rows(rows, bias, dim), want + bias.astype(np.float32)),
+                                f"dim {dim} K {k}")
         with self.assertRaises(X.Exl3Error):
             X.ngram_rows(np.zeros((1, 92), np.uint16))
+        with self.assertRaises(X.Exl3Error):   # 1 + 128 * 3 / 16 words are no row of 160
+            X.ngram_bits(25, 160)
+        with self.assertRaises(X.Exl3Error):   # nor a row width that is not whole 32-value blocks
+            X.ngram_bits(1 + 3 * 3, 48)
 
     def test_ngram_row_checksums(self):
         # the values tests/kernels/exl3_ngram_parity.cpp expects of the engine's decoder
