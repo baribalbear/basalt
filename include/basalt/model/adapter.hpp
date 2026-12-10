@@ -211,6 +211,9 @@ public:
     virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
+    /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
+    /// a round's planning and its window returns the larger one here.
+    virtual int batch_capacity() const { return batch_rows(); }
     /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many
     /// slots run returns fewer (with one row a slot, no slot drafts). Past batch_rows() the round runs several windows of at
     /// most batch_rows() rows each.
@@ -251,6 +254,9 @@ public:
     /// True when the drafter lives on card 1 (head card) rather than card 0,
     /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
     virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// True when the batch check may run its overlapped pass on these sessions: decode_batch_stage0 of one call on the
+    /// calling thread while decode_batch_stage1 of the call before it (other sessions) runs on a second thread.
+    virtual bool split_pipeline_overlap_check() const { return false; }
     /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
     /// distinct sessions of this model (this one first).
     virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {

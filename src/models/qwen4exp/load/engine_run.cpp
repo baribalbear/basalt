@@ -18,6 +18,7 @@
 #include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
@@ -73,13 +74,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split)
         const bool has_dmtp = !srcs.dmtp.empty();
-        const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
+        // CUDA0 runs the whole stack on one card and beside a peer (the peer holds expert copies only), so the block
+        // drafters' taps are read there in both; a layer split puts the stack on several cards
+        const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
         const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
-                             (o.drafter == "dmtp" || (o.drafter.empty() && one_card));
-        // the pack's plain block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
-        // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
+                             (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
+        // the pack's plain block drafter where one card runs the whole stack (one card, or beside a peer), the MTP with a
+        // layer split or when --drafter mtp asks for it
         const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
-                           (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
+                           (o.drafter == "dflash2" || (o.drafter.empty() && (whole_stack || !has_mtp)));
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
         if (o.drafter == "dmtp") {
@@ -231,18 +234,20 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     bool multi_gpu = split_mode && !split_same;
-    // two stages with the drafter and one conversation at a time pipeline their windows: a second chain of verifiers over
-    // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
-    const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
-    constexpr int kPairMib0 = 280, kPairMibLater = 160;
+    constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
     {   // the unset value is the model's default spare
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
                                                                                          basalt::models::kQwen4expReserve.mib, vram_floor_mib());
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }
-    if (pipe_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
+    // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
+    // and taken back by chain_b_off when the experts would not fit beside it.
+    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
+                           o.dflash2.empty() && o.dmtp.empty() && !o.reproducible && !o.vision &&
+                           cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
@@ -450,7 +455,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.split = &split;
     context.dense_i8 = &dense_i8;
     context.multi_gpu = &multi_gpu;
-    context.pipe_want = &pipe_want;
+    context.pipe_batch_want = &pipe_batch_want;
+    context.kPairMib0 = &kPairMib0;
     context.kPairMibLater = &kPairMibLater;
     context.no_spec = &no_spec;
     context.rope_cfg = &rope_cfg;
