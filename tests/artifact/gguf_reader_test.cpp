@@ -95,6 +95,18 @@ int main() {
         check(basalt::block_geometry(39, be, bb) && be == 32 && bb == 17, "block_geometry(MXFP4) is 32 elems / 17 bytes");
         check(basalt::block_geometry(19, be, bb) && be == 256 && bb == 50, "block_geometry(IQ1_S) is 256 elems / 50 bytes");
         check(basalt::block_geometry(15, be, bb) && be == 256 && bb == 292, "block_geometry(Q8_K) is 256 elems / 292 bytes");
+        {
+            basalt::TensorInfo ng;
+            ng.name = "per_layer_token_embd.weight";
+            ng.type = 186; // EXL3R_6
+            ng.shape = {128, 4};
+            check(basalt::tensor_block_geometry(ng, be, bb) && be == 128 && bb == 98, "EXL3R_6 row of 128 is 128 elems / 98 bytes");
+            check(basalt::tensor_payload_bytes(ng) == 4 * 98, "EXL3R_6 128 x 4 payload is 392 bytes");
+            ng.shape = {160, 4};
+            check(basalt::tensor_block_geometry(ng, be, bb) && be == 160 && bb == 122, "EXL3R_6 row of 160 is 160 elems / 122 bytes");
+            ng.type = 181; ng.shape = {8, 1}; // 8 x 1 bit is half a uint16 word
+            check(!basalt::tensor_block_geometry(ng, be, bb), "EXL3R_1 row of 8 is not whole words");
+        }
         basalt::TensorInfo mx;
         mx.name = "blk.0.ffn_gate.weight";
         mx.shape = {64, 4};

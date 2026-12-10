@@ -11,7 +11,8 @@ The format is in exl3.py.
                    an EXL3 matrix's weight computed in double and stored once as Q6_K or Q8_0, an EXL3 embedding
                    table as Q8_0, the rest as BF16, F32 or F16
   gguf             the n-gram table: when the checkpoint directory holds ngram_embedding.safetensors, its rows (an fp16
-                   scale and a ring of 160 steps of K bits, 2 + 20 K bytes) byte for byte as per_layer_token_embd.weight,
+                   scale and a ring of D steps of K bits, 2 + D K / 8 bytes, D BASE's row width: 160 Flash-Next,
+                   128 Qwen4-35B-A3B) byte for byte as per_layer_token_embd.weight,
                    type 180 + K, and the heads' biases as per_layer_token_embd.head_bias (F16); else BASE's table, as
                    stored
 
@@ -114,10 +115,12 @@ NGRAM_BIAS_NAME = "per_layer_token_embd.head_bias"
 class NgramTable:
     """The n-gram table of an EXL3 checkpoint (format exl3_ngram_trellis): shards of rows that follow one another in
     the file, copied as they are, and the per-head bias.  `kv` is the pack's GGUF metadata: its hash constants (head
-    offsets and vocabulary sizes, layer multipliers) must equal the file's, and `rows` is the table's row count in BASE."""
+    offsets and vocabulary sizes, layer multipliers) must equal the file's, `rows` is the table's row count in BASE and
+    `dim` its row width (160 for Flash-Next, 128 for Qwen4-35B-A3B)."""
 
-    def __init__(self, path, kv: dict, rows: int):
+    def __init__(self, path, kv: dict, rows: int, dim: int = X.NGRAM_DIM):
         self.path = pathlib.Path(path)
+        self.dim = dim
         head, base = S.read_safetensors_header(self.path)
         for k, v in head.items():   # every tensor's byte range is its shape's worth of values
             if k == "__metadata__":
@@ -132,8 +135,8 @@ class NgramTable:
         md = head.get("__metadata__") or {}
         if (md.get("format"), md.get("codebook")) != ("exl3_ngram_trellis", "mul1"):
             raise S.ConvertError(f"{self.path}: not an exl3_ngram_trellis table of mul1 rows")
-        if md.get("row_dim") != str(X.NGRAM_DIM):
-            raise S.ConvertError(f"{self.path}: rows of {md.get('row_dim')} values, not {X.NGRAM_DIM}; "
+        if md.get("row_dim") != str(dim):
+            raise S.ConvertError(f"{self.path}: rows of {md.get('row_dim')} values, the pack's table has rows of {dim}; "
                                  "--ngram-from-base takes the base pack's table instead")
 
         def one(suffix, dtype, shape):
@@ -156,13 +159,13 @@ class NgramTable:
             pairs[key] = [int(x) for x in v]
             if pairs[key] != [int(x) for x in kv.get(f"{arch}.ple.{key}", [])]:
                 raise S.ConvertError(f"{self.path}: {key} differs from the pack's {arch}.ple.{key}")
-        name, bias = one(".head_bias", "F16", [heads, X.NGRAM_DIM])
+        name, bias = one(".head_bias", "F16", [heads, dim])
         if pairs["head_offsets"] != [sum(pairs["head_vocab_sizes"][:h]) for h in range(heads)]:
             raise S.ConvertError(f"{self.path}: head_offsets are not the running sum of head_vocab_sizes")
         if not np.isfinite(bias).all():
             raise S.ConvertError(f"{self.path}: head_bias has a non-finite value")
         self.bias = bias.tobytes()
-        self.bias_shape = [X.NGRAM_DIM, heads]   # GGUF order: the fast axis first
+        self.bias_shape = [dim, heads]   # GGUF order: the fast axis first
         stem = name[:-len(".head_bias")]
         shards = {}
         for k, v in head.items():
@@ -173,7 +176,7 @@ class NgramTable:
             raise S.ConvertError(f"{self.path}: the shards of {stem} are not numbered 0 .. n - 1")
         words = shards[0]["shape"][1]
         try:
-            self.k = X.ngram_bits(words)
+            self.k = X.ngram_bits(words, dim)
         except X.Exl3Error as e:
             raise S.ConvertError(f"{self.path}: {e}") from None
         self.row_bytes = 2 * words

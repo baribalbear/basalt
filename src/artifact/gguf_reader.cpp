@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < ordered.size(); ++i) {
                 const auto* t = ordered[i];
                 int el = 0, by = 0;
-                if (!basalt::block_geometry(t->type, el, by)) {
+                if (!basalt::tensor_block_geometry(*t, el, by)) {
                     ++unknown;
                     continue;
                 }
