@@ -10,7 +10,13 @@ endif()
 if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 endif()
+# Set the default after reading the toolchain and before enabling the languages.
+list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 project(basalt VERSION 0.7.3 LANGUAGES C CXX CUDA)
+list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
+  unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
+endif()
 include(cmake/target_arch.cmake)
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
@@ -20,9 +26,6 @@ file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
-endif()
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
@@ -31,6 +34,7 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
+option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
@@ -70,8 +74,8 @@ endfunction()
 # explicitly for the host-side programs that call the runtime themselves
 find_package(CUDAToolkit REQUIRED)
 # Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
-# When PEER_ADA is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally compile
-# for sm_89 (Ada) so a non-Blackwell card can serve as the expert tier.
+# When PEER_ADA or PEER_AMPERE is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally
+# compile for sm_89 (Ada) or sm_86 / sm_80 (Ampere) so a non-Blackwell card can serve as the expert tier.
 # cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
   message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: basalt needs CUDA 13.0 or newer")
@@ -284,6 +288,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_window_rows_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_window_rows_test COMMAND qwen4exp_window_rows_test)
+  # layer-split post-cache VRAM budget, slot clamping, min borrowable cache and prompt OOM advice (host only)
+  add_executable(qwen4exp_split_budget_test tests/models/qwen4exp/load/split_budget_test.cpp)
+  target_include_directories(qwen4exp_split_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_split_budget_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_split_budget_test COMMAND qwen4exp_split_budget_test)
   # the geometry a pack's metadata states: the two shapes, the refusals and the knobs (host only)
   add_executable(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -895,6 +904,7 @@ target_link_libraries(core PUBLIC model_file artifact platform warnings ${_gpu_r
 
 add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
 target_link_libraries(basalt-device PRIVATE core)
+basalt_ship_to_bin(basalt-device)   # basalt-bench measures host-to-device speed through it; an unpacked release needs it beside the bench
 
 if(BASALT_MODEL_QWEN4EXP)
 add_executable(basalt-load src/models/qwen4exp/plan/load_main.cpp)
@@ -903,10 +913,20 @@ basalt_embed_manifest(basalt-load)
 endif()
 
 # Peer-tier compilation: the expert-window decode kernels, the peer prefill mmq/iota kernels and the
-# small utility kernels that run on the peer card additionally compile for sm_89 (Ada), so a non-Blackwell
-# card can serve as the expert tier. Must be set BEFORE the targets that compile these files are defined.
+# small utility kernels that run on the peer card additionally compile for sm_89 (Ada) or sm_86/sm_80 (Ampere),
+# so a non-Blackwell card can serve as the expert tier. Both options may be on at once. Must be set
+# BEFORE the targets that compile these files are defined.
+set(BASALT_PEER_ARCH_FLAGS "")
 if(PEER_ADA)
   add_compile_definitions(BASALT_PEER_ADA=1)
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_89,code=sm_89")
+endif()
+if(PEER_AMPERE)
+  add_compile_definitions(BASALT_PEER_AMPERE=1)
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_86,code=sm_86")
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_80,code=sm_80")
+endif()
+if(BASALT_PEER_ARCH_FLAGS)
   set_source_files_properties(
     src/models/qwen4exp/kernels/dec_moe.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
@@ -946,7 +966,7 @@ if(PEER_ADA)
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
-    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
+    PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()
 
 # ---- kernels ----
@@ -1030,11 +1050,19 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-if(PEER_ADA)
-  # the two-stage head's share of the vocabulary (q80p_vhead) runs on the peer, behind its window; appended, since the
-  # line above sets this file's options
-  set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS
-               "--generate-code=arch=compute_89,code=sm_89")
+
+# The peer serves its share of the LM head: with two cards the head is split by vocabulary
+# (src/models/qwen4exp/decode/verify/head_split.cpp) whenever the peer bandwidth earns a share - in the
+# expert-tier mechanism too, not only a layer split - so these kernels need the peer architecture as
+# well.  APPEND, and after the block above: COMPILE_OPTIONS is a single property, and a second
+# set_source_files_properties on the same source replaces whatever the first one set.
+if(BASALT_PEER_ARCH_FLAGS)
+  set_property(SOURCE
+      src/models/qwen4exp/kernels/q5k_head.cu
+      src/models/qwen4exp/kernels/q80_vhead.cu
+      src/models/qwen4exp/kernels/cvec.cu
+      src/kernels/cuda/native_mmvq.cu
+      APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
 endif()
 
 # ---- engine -----------------------------------------------------
@@ -1992,7 +2020,7 @@ endif()
 # INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
 add_executable(kv_q8_parity tests/models/qwen4exp/kernels/kv_q8_parity.cpp)
 target_include_directories(kv_q8_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(kv_q8_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(kv_q8_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_q8_parity COMMAND kv_q8_parity)
 
 # Decode attention for a few queries vs qsa_decode_attn_batch + the gate, bitwise (GPU, synthetic, no model).
@@ -2040,6 +2068,14 @@ add_executable(q80_proxy_parity tests/models/qwen4exp/kernels/q80_proxy_parity.c
 target_include_directories(q80_proxy_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_proxy_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q80_proxy_parity COMMAND q80_proxy_parity 100000 200)
+add_executable(head_topk_parity tests/models/qwen4exp/kernels/head_topk_parity.cpp)
+target_include_directories(head_topk_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(head_topk_parity PRIVATE model_qwen4exp_kernels kernels_tile ${_gpu_runtime_target})
+basalt_gpu_test(NAME head_topk_parity COMMAND head_topk_parity)
+add_executable(i8p_head_parity tests/models/qwen4exp/kernels/i8p_head_parity.cpp)
+target_include_directories(i8p_head_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(i8p_head_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME i8p_head_parity COMMAND i8p_head_parity 20096 2)
 add_executable(q80_vhead_parity tests/models/qwen4exp/kernels/q80_vhead_parity.cpp)
 target_include_directories(q80_vhead_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_vhead_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -2717,10 +2753,10 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  if(PEER_ADA)
-    # its SwiGLU runs on the second card, which may be the sm_89 peer
+  if(BASALT_PEER_ARCH_FLAGS)
+    # its SwiGLU runs on the second card, which may be an older peer
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
-                 "--generate-code=arch=compute_89,code=sm_89")
+                 ${BASALT_PEER_ARCH_FLAGS})
   endif()
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
