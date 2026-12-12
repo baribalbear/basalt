@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es", "ru", "zh"]);
+assert.deepEqual(codes, ["en", "es", "it", "ru", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -30,9 +30,9 @@ for (const [key, value] of Object.entries(en.strings)) {
   assert.ok(!value.includes("—"), `en.${key} uses an em dash`);
 }
 
-// Spanish and Russian have exactly the English keys, no empty values, and the same {placeholders} per key.
+// Other locales have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["es", "ru", "zh"]) {
+for (const code of ["es", "it", "ru", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
@@ -124,7 +124,7 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-ru") > at("i18n-es") && at("i18n-zh") > at("i18n-ru") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-it") > at("i18n-es") && at("i18n-ru") > at("i18n-it") && at("i18n-zh") > at("i18n-ru") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
   assert.ok(!src.includes("<select"), `${f}: the language list is the "..." menu, not a native select`);
   assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
@@ -133,6 +133,7 @@ for (const f of ["index.html"]) {
 // selection order: stored choice, else browser language with a dictionary, else English
 for (const [opts, lang, tag] of [
   [{ stored: "es", language: "en-US" }, "es", "es-ES"],
+  [{ stored: "it", language: "en-US" }, "it", "it-IT"],
   [{ stored: "ru", language: "en-US" }, "ru", "ru-RU"],
   [{ stored: "zh", language: "en-US" }, "zh", "zh-CN"],
   [{ language: "zh-CN" }, "zh", "zh-CN"],
@@ -140,6 +141,9 @@ for (const [opts, lang, tag] of [
   [{ stored: "en", language: "es-ES" }, "en", "en-US"],
   [{ language: "es-MX" }, "es", "es-ES"],
   [{ language: "es" }, "es", "es-ES"],
+  [{ language: "it-IT" }, "it", "it-IT"],
+  [{ language: "it-CH" }, "it", "it-IT"],
+  [{ language: "it" }, "it", "it-IT"],
   [{ language: "ru-RU" }, "ru", "ru-RU"],
   [{ language: "ru" }, "ru", "ru-RU"],
   [{ language: "en-GB" }, "en", "en-US"],
@@ -164,9 +168,14 @@ assert.equal(russian.BTI18N.stateLabel("queued"), "Очередь");
 assert.equal(russian.titleEl.attrs.title, "Цены и итоги");
 const chinese = loadLoader({ language: "zh-CN" });
 assert.equal(chinese.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
-  "自 S 起：P 提示词 token（U 复用），R 读取中，G 生成中");
+  "自 S 起：P 提示词 token（U 复用），读取 R，生成 G");
 assert.equal(chinese.BTI18N.stateLabel("queued"), "排队");
 assert.equal(chinese.titleEl.attrs.title, "定价与总计");
+const italian = loadLoader({ language: "it-IT" });
+assert.equal(italian.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "Dal S: P token di prompt (U riutilizzati), R in lettura, G in generazione");
+assert.equal(italian.BTI18N.stateLabel("queued"), "In coda");
+assert.equal(italian.titleEl.attrs.title, "Prezzi e totali");
 
 console.log("Web i18n dictionaries and loader: passed");
 
@@ -204,9 +213,15 @@ for (const f of ["index.html"]) {
   ctx.BTI18N.setLang("ru");
   assert.equal(seen.length, 2);
   assert.equal(ctx.BTI18N.stateLabel("queued"), "Очередь");
+  ctx.BTI18N.setLang("it");
+  assert.equal(seen.length, 3);
+  assert.equal(ctx.BTI18N.lang, "it");
+  assert.equal(ctx.BTI18N.tag, "it-IT");
+  assert.equal(ctx.BTI18N.stateLabel("queued"), "In coda");
+  assert.equal(ctx.BTI18N.num(1234567), "1.234.567");
   off();
   ctx.BTI18N.setLang("zh");
-  assert.equal(seen.length, 2, "an unsubscribed listener is not called");
+  assert.equal(seen.length, 3, "an unsubscribed listener is not called");
   assert.equal(ctx.reloads, 0);
   // a subscriber that throws does not stop the others
   let reached = false;
@@ -235,6 +250,51 @@ for (const f of ["index.html"]) {
   assert.ok(bar.innerHTML.includes(`>${ctx.BTI18N.t("topbar.console")}<`) && bar.innerHTML.includes(`aria-label="${ctx.BTI18N.t("topbar.menu")}"`), bar.innerHTML);
   assert.notEqual(ctx.BTI18N.t("topbar.console"), "Console");
   assert.equal(ctx.reloads, 0);
+}
+
+// Lock screen: submitting the key works initially and after an in-place language switch (no keep-parameter shadowing).
+{
+  const ctx = loadLoader({ language: "en-US" });
+  const sess = {};
+  const els = {
+    "#key": { value: "", type: "password", focus() {} },
+    "#lk-eye": { innerHTML: "", title: "", setAttribute() {} },
+    ".inp": { classList: { remove() {}, toggle() {} } },
+    ".note": { textContent: "" },
+    "form": { onsubmit: null },
+    "canvas": {},
+  };
+  const lockHost = {
+    hidden: true, innerHTML: "",
+    contains: () => true, replaceChildren() {},
+    querySelector: sel => els[sel] || null,
+  };
+  ctx.sessionStorage = { getItem: k => sess[k] || null, setItem(k, v) { sess[k] = v; } };
+  ctx.location.host = "localhost:8080";
+  ctx.lockTerrain = () => {};
+  ctx.addEventListener = () => {};
+  ctx.document.body = { classList: { add() {}, remove() {} } };
+  ctx.document.getElementById = id => (id === "lock" ? lockHost : null);
+  ctx.document.activeElement = els["#key"];
+  vm.runInNewContext(fs.readFileSync(path.join(webDir, "lock.js"), "utf8") + "\nglobalThis.BTLock = BTLock;", ctx);
+  const got = [];
+  ctx.BTLock.init(k => got.push(k));
+  ctx.BTLock.show(false);
+  assert.ok(lockHost.innerHTML.includes(`>${ctx.BTI18N.t("lock.connect")}<`));
+  els["#key"].value = "  secret-1  ";
+  els.form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(got, ["secret-1"]);
+  assert.equal(ctx.BTLock.key(), "secret-1");
+  assert.equal(sess["basalt.key"], "secret-1");
+
+  els["#key"].value = "secret-2";
+  ctx.BTI18N.setLang("es");
+  assert.ok(lockHost.innerHTML.includes(`>${ctx.BTI18N.t("lock.connect")}<`));
+  assert.equal(els["#key"].value, "secret-2");
+  els.form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(got, ["secret-1", "secret-2"]);
+  assert.equal(ctx.BTLock.key(), "secret-2");
+  assert.equal(sess["basalt.key"], "secret-2");
 }
 
 // No module reloads the page to change language, and every module that draws strings subscribes.
