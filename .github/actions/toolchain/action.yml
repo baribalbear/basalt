@@ -52,13 +52,13 @@ runs:
         echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
         echo CUDA_PATH=/usr/local/cuda-13.0 >> "$GITHUB_ENV"
 
-    # fork: CUDA 13.5.0 through vhrabar's Jimver fork, without upstream's toolkit cache (its key and path come from
-    # inputs.cuda-version, which is not the version installed here)
+    # fork: CUDA 13.5.1 through vhrabar's Jimver fork (b94bc483 adds 13.5.1 on top of e258a245's 13.5.0), without
+    # upstream's toolkit cache (its key and path come from inputs.cuda-version, which is not the version installed here)
     - name: CUDA toolkit (Windows)
       if: runner.os == 'Windows' && runner.arch != 'ARM64'
-      uses: vhrabar/cuda-toolkit@e258a245fb754f9afb7f8ec9e55acaf9ddbe6398 # CUDA 13.5.0 (Jimver PR #448)
+      uses: vhrabar/cuda-toolkit@b94bc483a121f436bf549ee03ee2646fc38e068e # CUDA 13.5.1 (vhrabar's Jimver fork)
       with:
-        cuda: '13.5.0'
+        cuda: '13.5.1'
         method: network
         sub-packages: '["nvcc", "cudart", "crt", "nvvm", "cublas_dev", "nvrtc_dev", "visual_studio_integration"]'
         use-github-cache: true
