@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include <utility>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -430,7 +431,48 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
-    for (int ci = 0; ci < count; ++ci) {
+    // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
+    // its own store (MtpDrafter::draft_slots); slot by slot otherwise.
+    // The current end-to-end gain is verified on a single card with every target expert resident. Keep the
+    // slot-by-slot draft path when the verifier has host or peer expert work, including during a cache loan.
+    const int64_t experts = rt.g.n_layers * rt.g.n_expert;
+    bool one_pass = nfull >= 2 && rt.stages.empty() && !rt.peer.valid() && rt.xpeers.empty() &&
+                    rt.ver.zero_doorbell() && experts > 0 && (int64_t) rt.host_res.size() == experts &&
+                    experts_home(rt.host_res, 0, experts);
+    int pass_check = 0;
+#ifdef BASALT_MTP_SLOT_CHECKS
+    // Test engine only: --exp mtp_slot_pass: 0 slot by slot; 2 the
+    // passes checked against slot by slot, 3 with rounds on tier 1, 4-6 with a planted fault the check must count (a
+    // slot's K/V appends; a slot's context limit; a chain step's input), 7 with a planted failure after a chain depth
+    static const int pass_mode = (int) basalt::core::exp_flag("mtp_slot_pass", 1);
+    one_pass = pass_mode >= 2 ? nfull >= 2 : pass_mode != 0 && one_pass;
+    pass_check = pass_mode >= 2 ? pass_mode - 1 : 0;
+#endif
+    std::vector<basalt::core::MtpDrafter::SlotDraft> sd;
+    std::vector<int32_t> pk;
+    if (one_pass) {
+        sd.resize((size_t) nfull);
+        pk.assign((size_t) nfull * MR, 0);
+        for (int ci = 0; ci < nfull; ++ci) {
+            Session& s = *ss[ord[ci]];
+            int32_t* picks = pk.data() + (size_t) ci * MR;
+            for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
+            if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
+            basalt::core::MtpDrafter::SlotDraft& d = sd[(size_t) ci];
+            d.id = s.b_; d.R_rows = Rw + (size_t) s.r0_ * HCN; d.T = s.rows_; d.tokens = picks; d.p = s.pos0_;
+            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = s.cum_.th();
+            d.ple = rt.bslot_ss[0][(size_t) s.b_].get();
+            d.drafts = s.dr_; d.probs = s.dp_; d.n_drafts = &s.n_dr_;
+        }
+        one_pass = rt.mtp.slots_ok(sd.data(), nfull);
+    }
+    if (one_pass) {
+        if (!rt.mtp.draft_slots(sd.data(), nfull, err, pass_check)) return {Status::Error, err};
+        rt.mtp.set_cum_th(sd.back().cum_th);   // the setters as the loop below leaves them
+        rt.mtp.set_draft_cap(0);
+        for (int ci = 0; ci < nfull; ++ci) ss[ord[ci]]->since_draft_ = 0;
+    }
+    for (int ci = one_pass ? nfull : 0; ci < count; ++ci) {
         Session& s = *ss[ord[ci]];
         const float* rows = Rw + (size_t) s.r0_ * HCN;
         int32_t picks[MR] = {};
@@ -737,6 +779,17 @@ int Session::prefill_window_rows() const {
     if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns) return 0;
     if (!e_.peer.valid()) return kBetweenRows;
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
+}
+
+int Session::prefill_alone_rows() const {
+    if (prefill_window_rows() <= 0 || e_.peer.valid() || !e_.xpeers.empty() || !e_.ver.zero_doorbell()) return 0;
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
+    if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
+    // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
+    const int64_t chunk = e_.read_cap();
+    if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
+    return kAloneRows;
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
