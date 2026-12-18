@@ -683,8 +683,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // An automatically sized split stage or peer tier can use all the RAM above the reserve. Ask for refills
         // that bypass the file cache so cache growth between requests does not trip the RAM guard.
         // Explicit tiers keep the usual policy for a mapped pack. Whether those reads use the cache depends on
-        // the platform and file system.
-        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
+        // the platform and file system. A model that sets refill_uncached goes around the cache for any self-sized
+        // tier (the file is mapped too, so NTFS then completes these reads one at a time).
+        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty() || s_.refill_uncached);
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
