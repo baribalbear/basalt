@@ -669,13 +669,15 @@ void start_ram_guard(uint64_t floor_bytes) {
                                                 : RamGuardReading{fallback_avail, configured};
             uint64_t avail = cur.available;
             const uint64_t floor = cur.floor;
+            // m5n B3: the give-back sees plain free memory (its page-cache relief is what keeps the
+            // SSD-read prompt fast); only the level judge, which stops requests, counts the view's
+            // resident pages free (guard_judge's credit).
             if ((credit = view_credit()) > 0) {
-                avail += credit;
                 static bool logged_credit = false;   // m5n: the first credit, to check the reading on lair
                 if (!logged_credit && credit >= (1ull << 30)) {
                     logged_credit = true;
                     basalt::log::info("basalt", "RAM guard: counts %llu MiB of the mapped experts view free (%llu MiB with it)",
-                                      (unsigned long long) (credit >> 20), (unsigned long long) (avail >> 20));
+                                      (unsigned long long) (credit >> 20), (unsigned long long) ((avail + credit) >> 20));
                 }
             }
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
@@ -697,10 +699,12 @@ void start_ram_guard(uint64_t floor_bytes) {
                     have_hm = read_host_available_memory(hm, "", "", "");
                     fallback_avail = have_hm ? 0 : os_available_memory();
                     avail_after = have_hm ? ram_guard_reading(hm, configured).available : fallback_avail;
+                    credit = view_credit();
                     last_reclaim = std::chrono::steady_clock::now();
                 }
             }
 #endif
+            // judged with the credit: a view the guard can give back is no reason to stop
             {
                 std::lock_guard<std::mutex> judge(g_judge_mu);
                 if (g_guard_epoch.accepts(epoch)) guard_judge(hm, have_hm, fallback_avail, credit);
