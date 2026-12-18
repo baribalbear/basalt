@@ -2,6 +2,9 @@
 // This file: the memory the host can give (the cgroup and /proc readers), the RAM budget, the memory watchdog and the
 // RAM guard.
 #include "memory_internal.hpp"
+#if defined(_WIN32)
+#include <psapi.h>   // K32GetProcessMemoryInfo
+#endif
 
 namespace basalt::platform {
 
@@ -537,11 +540,12 @@ RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under 
 BelowFloorClock g_below;            // how long the reading has been below the floor (under g_judge_mu)
 
 // Judges the reading against the floor under g_judge_mu: sets the level, counts drops and logs changes.
-void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0) {
+// m5n: credit (the mapped experts view's resident pages, Windows) counts as free on top of the reading.
+void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0, uint64_t credit = 0) {
     const uint64_t configured = g_guard_floor.load();
     const RamGuardReading sample = have_hm ? guard_reading(hm, configured)
                                            : RamGuardReading{fallback_avail, configured};
-    const uint64_t avail = sample.available;
+    const uint64_t avail = sample.available + credit;
     const uint64_t floor = sample.floor;
     const bool known = have_hm || avail > 0;
     const uint64_t hard = ram_hard_floor(floor);
@@ -615,6 +619,36 @@ void reclaim_view_now() {
         (void) drop_mapped_view(base, bytes, off, std::min(kReclaimChunk, bytes - off));
     }
 }
+
+// The view's pages in this process's working set: clean file pages the OS trims on its own under pressure, so the guard
+// counts them free rather than as other programs' memory, and gives the view back only when that total runs low (a
+// give-back of pages a read touches again only refaults them, m5n 2026-12-18). Approximated by the shared working set
+// (PROCESS_MEMORY_COUNTERS_EX2, Windows 10 1809+; the struct is spelled out so an older SDK still builds); 0 without a view.
+struct PmcEx2 {
+    DWORD cb;
+    DWORD PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage,
+        QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage, PrivateWorkingSetSize;
+    ULONG64 SharedCommitUsage;
+};
+uint64_t view_credit() {
+    {
+        std::lock_guard<std::mutex> lock(g_reclaim_mu);
+        if (g_reclaim_base == nullptr) return 0;
+    }
+    PmcEx2 pmc{};
+    pmc.cb = sizeof pmc;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc) ||
+        pmc.WorkingSetSize <= pmc.PrivateWorkingSetSize)
+        return 0;
+    const uint64_t shared = (uint64_t) (pmc.WorkingSetSize - pmc.PrivateWorkingSetSize);
+    uint64_t cap;
+    {
+        std::lock_guard<std::mutex> lock(g_reclaim_mu);
+        cap = g_reclaim_bytes;
+    }
+    return std::min(shared, cap);
+}
 #endif
 }  // namespace
 
@@ -652,12 +686,22 @@ void start_ram_guard(uint64_t floor_bytes) {
             HostMemory hm;
             bool have_hm = read_host_available_memory(hm, "", "", "");
             uint64_t fallback_avail = have_hm ? 0 : os_available_memory();
+            uint64_t credit = 0;   // m5n: the mapped experts view's resident pages, counted free (Windows)
 #if defined(_WIN32)
             const uint64_t configured = g_guard_floor.load();
             const RamGuardReading cur = have_hm ? ram_guard_reading(hm.physical(), configured)
                                                 : RamGuardReading{fallback_avail, configured};
             uint64_t avail = cur.available;
             const uint64_t floor = cur.floor;
+            if ((credit = view_credit()) > 0) {
+                avail += credit;
+                static bool logged_credit = false;   // m5n: the first credit, to check the reading on lair
+                if (!logged_credit && credit >= (1ull << 30)) {
+                    logged_credit = true;
+                    basalt::log::info("basalt", "RAM guard: counts %llu MiB of the mapped experts view free (%llu MiB with it)",
+                                      (unsigned long long) (credit >> 20), (unsigned long long) (avail >> 20));
+                }
+            }
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
             const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - last_reclaim).count();
@@ -683,7 +727,7 @@ void start_ram_guard(uint64_t floor_bytes) {
 #endif
             {
                 std::lock_guard<std::mutex> judge(g_judge_mu);
-                if (g_guard_epoch.accepts(epoch)) guard_judge(hm, have_hm, fallback_avail);
+                if (g_guard_epoch.accepts(epoch)) guard_judge(hm, have_hm, fallback_avail, credit);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -717,7 +761,11 @@ void ram_guard_pause(bool paused) {
         if (g_guard_on.load()) {
             HostMemory hm;
             const bool have_hm = read_host_available_memory(hm, "", "", "");
+#if defined(_WIN32)
+            guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory(), view_credit());
+#else
             guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
+#endif
         }
     }
     g_guard_epoch.set_paused(paused);
