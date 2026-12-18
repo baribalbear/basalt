@@ -2,6 +2,9 @@
 // This file: the memory the host can give (the cgroup and /proc readers), the RAM budget, the memory watchdog and the
 // RAM guard.
 #include "memory_internal.hpp"
+#if defined(_WIN32)
+#include <psapi.h>   // K32GetProcessMemoryInfo
+#endif
 
 namespace basalt::platform {
 
@@ -544,6 +547,36 @@ void reclaim_view_now() {
         (void) drop_mapped_view(base, bytes, off, std::min(kReclaimChunk, bytes - off));
     }
 }
+
+// The view's pages in this process's working set: clean file pages the OS trims on its own under pressure, so the guard
+// counts them free rather than as other programs' memory, and gives the view back only when that total runs low (a
+// give-back of pages a read touches again only refaults them, m5n 2026-12-18). Approximated by the shared working set
+// (PROCESS_MEMORY_COUNTERS_EX2, Windows 10 1809+; the struct is spelled out so an older SDK still builds); 0 without a view.
+struct PmcEx2 {
+    DWORD cb;
+    DWORD PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage,
+        QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage, PrivateWorkingSetSize;
+    ULONG64 SharedCommitUsage;
+};
+uint64_t view_credit() {
+    {
+        std::lock_guard<std::mutex> lock(g_reclaim_mu);
+        if (g_reclaim_base == nullptr) return 0;
+    }
+    PmcEx2 pmc{};
+    pmc.cb = sizeof pmc;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc) ||
+        pmc.WorkingSetSize <= pmc.PrivateWorkingSetSize)
+        return 0;
+    const uint64_t shared = (uint64_t) (pmc.WorkingSetSize - pmc.PrivateWorkingSetSize);
+    uint64_t cap;
+    {
+        std::lock_guard<std::mutex> lock(g_reclaim_mu);
+        cap = g_reclaim_bytes;
+    }
+    return std::min(shared, cap);
+}
 #endif
 }  // namespace
 
@@ -580,6 +613,15 @@ void start_ram_guard(uint64_t floor_bytes) {
             }
             uint64_t avail = available_memory();
 #if defined(_WIN32)
+            if (const uint64_t credit = view_credit(); credit > 0) {
+                avail += credit;
+                static bool logged_credit = false;   // m5n: the first credit, to check the reading on lair
+                if (!logged_credit && credit >= (1ull << 30)) {
+                    logged_credit = true;
+                    basalt::log::info("basalt", "RAM guard: counts %llu MiB of the mapped experts view free (%llu MiB with it)",
+                                      (unsigned long long) (credit >> 20), (unsigned long long) (avail >> 20));
+                }
+            }
             const uint64_t floor = g_guard_floor.load();
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
             const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -632,7 +674,11 @@ void ram_guard_pause(bool paused) {
     if (!paused) {
         g_below = BelowFloorClock{};   // a sleep is not time spent below the floor
         // Publish the fresh judgement before a new polling period begins.
+#if defined(_WIN32)
+        if (g_guard_on.load()) guard_judge(available_memory() + view_credit());
+#else
         if (g_guard_on.load()) guard_judge(available_memory());
+#endif
     }
     g_guard_epoch.set_paused(paused);
 }
