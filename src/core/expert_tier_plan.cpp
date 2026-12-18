@@ -18,11 +18,14 @@ namespace basalt::core {
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     std::vector<int32_t>& r = recall_[(size_t) layer];
+    const size_t base = (size_t) layer * n_expert_;
+    const bool homes = lends_homes();
+    if (homes && lent_home_.empty()) lent_home_.assign((size_t) n_layers_ * n_expert_, 0);
     for (int64_t s = lo; s < lo + n; ++s) {
         const int32_t o = owner_[(size_t) s];
         if (o >= 0 && std::find(r.begin(), r.end(), o) == r.end()) r.push_back(o);
+        if (o >= 0 && homes && s < base_slots() && !pinned(layer, o)) lent_home_[base + (size_t) o] = 1;
     }
-    const size_t base = (size_t) layer * n_expert_;
     std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) {
         return core::policy::copy_first(ram_homed(layer, a), stamp_[base + a], ram_homed(layer, b), stamp_[base + b]);
     });
@@ -35,12 +38,40 @@ bool ExpertTier::recalled() const {
 }
 
 bool ExpertTier::bulk_place(int layer, int e, uint64_t stamp) {
-    if (bulk_submit_failed_ || !pinned(layer, e)) return false;
+    const size_t idx = (size_t) layer * n_expert_ + e;
+    // a lent home goes back into an empty base slot that fits it, read from the file mapping (blob_of)
+    const bool home = !pinned(layer, e) && !lent_home_.empty() && lent_home_[idx] && lends_homes();
+    if (bulk_submit_failed_ || (!pinned(layer, e) && !home)) return false;
     const uint64_t bytes = blob_bytes_at(layer, e);
     const uint64_t at = stamp ? stamp : ++tick_;
     uint64_t best = ~0ull;
-    const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes);
+    int32_t slot = -1;
+    if (home) {
+        uint64_t best_cap = ~0ull;
+        const int64_t lo = base_lo_[(size_t) layer];
+        for (int64_t s = lo; s < lo + live_n(layer); ++s) {
+            if (owner_[(size_t) s] >= 0) continue;
+            const uint64_t cap = slot_cap(layer, (int32_t) s);
+            if (cap >= bytes && cap < best_cap) {
+                best_cap = cap;
+                slot = (int32_t) s;
+            }
+        }
+    } else {
+        slot = oldest_slot(layer, /*homes_too=*/false, best, bytes);
+    }
     if (slot < 0 || owner_[(size_t) slot] >= 0) return false;
+    if (home) {
+        lent_home_[idx] = 0;
+        if (const uint64_t cap = slot_cap(layer, slot); cap > bytes)   // the products read the slot's padding: zeros
+            if (const cudaError_t ce = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(slot)) + bytes, 0, (size_t) (cap - bytes),
+                                                       copy_stream_);
+                ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier home padding: %s", cudaGetErrorString(ce));
+                bulk_submit_failed_ = true;
+                return false;
+            }
+    }
     bulk_pending_.push_back({layer, e, slot});
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
@@ -239,8 +270,12 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
                 if (owner_[(size_t) s] == e) return true;
             return false;
         };
+        // a RAM expert, or a lent home (lends_homes) that the file mapping gives back
+        const auto back = [&](int e) {
+            return pinned(l, e) || (!lent_home_.empty() && lent_home_[(size_t) l * n_expert_ + e] && lends_homes());
+        };
         const auto place = [&](int e) {
-            if (!pinned(l, e) || held(e)) return true;
+            if (!back(e) || held(e)) return true;
             if (!bulk_place(l, e, lead_on_ ? core::policy::seed_stamp(top, put) : 0)) return false;
             if (lead_on_) ++put;
             --empty;
@@ -261,7 +296,7 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
             const bool allow_base = homes_.main == 0;
             std::vector<int32_t> rec_cands, keep_rem;
             for (int32_t e : r) {
-                if (!pinned(l, e) || held(e)) continue;
+                if (!back(e) || held(e)) continue;
                 if ((int64_t) rec_cands.size() < empty) rec_cands.push_back(e);
                 else keep_rem.push_back(e);
             }
@@ -282,7 +317,7 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
                 rk_cands.reserve((size_t) std::min<int64_t>(empty, n_expert_));
                 for (int k = 0; k < n_expert_ && (int64_t) rk_cands.size() < empty; ++k) {
                     const int e = ranked(l, k);
-                    if (pinned(l, e) && !held(e)) rk_cands.push_back(e);
+                    if (back(e) && !held(e)) rk_cands.push_back(e);
                 }
                 std::stable_sort(rk_cands.begin(), rk_cands.end(), [&](int32_t a, int32_t b) {
                     return blob_bytes_at(l, a) > blob_bytes_at(l, b);
@@ -291,7 +326,7 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
                     if (empty > 0 && place_with_reloc(l, e, allow_base)) --empty;
                 for (int k = 0; k < n_expert_ && empty > 0; ++k) {
                     const int e = ranked(l, k);
-                    if (pinned(l, e) && !held(e) && place_with_reloc(l, e, allow_base)) --empty;
+                    if (back(e) && !held(e) && place_with_reloc(l, e, allow_base)) --empty;
                 }
             }
         }
@@ -400,7 +435,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
         }
         if (any_tiered) base_cap_ = std::move(caps);
     }
-    const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
+    const bool seg = s_.lend_segment > 0 && (homes_.main == 0 || lends_homes()) && nb > 0 && core::vmm::supported();
     if (seg) {
         // The arena's tail goes first, so a lend takes the deepest slot of every layer in turn: the layers with the most
         // copies give up the most, down to a common level. The experts off the card then stay as even across the layers
@@ -451,6 +486,10 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
     const int64_t nb = base_slots();
     std::vector<int32_t> held, before_e;
     std::vector<uint8_t> hot((size_t) n_expert_);
+    // a home a move below overwrites has no RAM place to come back from: every base slot's home goes on the recall
+    // list first (restore skips the ones still on the card)
+    if (lends_homes())
+        for (int l = 0; l < n_layers_; ++l) recall(l, base_lo_[(size_t) l], live_n(l));
     for (int l = 0; l < n_layers_; ++l) {
         const size_t base = (size_t) l * n_expert_;
         const int64_t lo = base_lo_[(size_t) l], kept = std::min(keep[(size_t) l], live_n(l));
