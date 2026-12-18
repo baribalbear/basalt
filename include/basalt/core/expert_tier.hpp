@@ -127,6 +127,10 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// With lend_segment: the main card's homes are segmented too, so a prompt borrows the coldest of them when the card
+    /// has no copies to give; they have no RAM place, so restore() reads them back from the pack's file mapping. Only
+    /// where every expert has a host blob (some experts stay in the file) and no second card holds homes.
+    bool lend_homes = false;
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
@@ -493,6 +497,8 @@ private:
     /// [layer] the experts a shrink, lend or lend_all took off the card that no restore has put back, the most recently used
     /// first; `recall` adds the owners of slots [lo, lo + n) of `layer` (call before they are cleared).
     std::vector<std::vector<int32_t>> recall_;
+    /// [layer * n_expert + e] 1: a home a lend took from a base slot (lends_homes); restore reads it back from the file
+    std::vector<uint8_t> lent_home_;
     void recall(int layer, int64_t lo, int64_t n);
     bool recalled() const;
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
@@ -500,6 +506,8 @@ private:
     bool restore(bool ranked_too);
     void restore_enqueue(bool ranked_too);
     bool bulk_place(int layer, int e);
+    /// ExpertTierSpec::lend_homes in effect: homes on the main card, the file mapping behind every expert, no second card.
+    bool lends_homes() const { return s_.lend_homes && homes_.main > 0 && homes_.file > 0 && peers_.empty(); }
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
