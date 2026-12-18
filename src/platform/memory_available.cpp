@@ -648,13 +648,16 @@ void start_ram_guard(uint64_t floor_bytes) {
             }
             uint64_t avail = available_memory();
 #if defined(_WIN32)
-            if (const uint64_t credit = view_credit(); credit > 0) {
-                avail += credit;
+            // m5n B3: the give-back sees plain free memory (its page-cache relief is what keeps the
+            // SSD-read prompt fast); only the level judge, which stops requests, counts the view's
+            // resident pages free.
+            uint64_t credit = view_credit();
+            if (credit > 0) {
                 static bool logged_credit = false;   // m5n: the first credit, to check the reading on lair
                 if (!logged_credit && credit >= (1ull << 30)) {
                     logged_credit = true;
                     basalt::log::info("basalt", "RAM guard: counts %llu MiB of the mapped experts view free (%llu MiB with it)",
-                                      (unsigned long long) (credit >> 20), (unsigned long long) (avail >> 20));
+                                      (unsigned long long) (credit >> 20), (unsigned long long) ((avail + credit) >> 20));
                 }
             }
             const uint64_t floor = g_guard_floor.load();
@@ -675,7 +678,8 @@ void start_ram_guard(uint64_t floor_bytes) {
                     }
                     reclaim_view_now();
                     const uint64_t before = avail;
-                    avail = available_memory() + view_credit();
+                    avail = available_memory();
+                    credit = view_credit();
                     avail_after = avail;
                     last_reclaim = std::chrono::steady_clock::now();
                     static int logged_after = 0;   // m5n diagnostic: what the first give-backs freed
@@ -690,6 +694,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                     logged_no_view = true;
                 }
             }
+            avail += credit;   // judged with the credit: a view the guard can give back is no reason to stop
 #endif
             {
                 std::lock_guard<std::mutex> judge(g_judge_mu);
