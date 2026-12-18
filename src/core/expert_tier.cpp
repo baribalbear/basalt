@@ -42,7 +42,7 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 ExpertTier::~ExpertTier() {
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier freed below
-    if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
+    if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0, "ExpertTier destructor");   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
@@ -467,7 +467,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
-        platform::ram_guard_reclaim_view(file_.data(), file_.size());
+        platform::ram_guard_reclaim_view(file_.data(), file_.size(), "ExpertTier open");
     }
     // The adapters using this tier apply the NVFP4 scale tail to all three projections during prefill.
     auto uniform_scales = [&](int gu, int down) {

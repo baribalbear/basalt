@@ -547,13 +547,23 @@ void reclaim_view_now() {
 #endif
 }  // namespace
 
-void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
+void ram_guard_reclaim_view(const void* base, uint64_t bytes, const char* who) {
 #if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(g_reclaim_mu);
-    g_reclaim_base = bytes > 0 ? base : nullptr;
-    g_reclaim_bytes = g_reclaim_base != nullptr ? bytes : 0;
+    const void* was_base;
+    uint64_t was_bytes;
+    {
+        std::lock_guard<std::mutex> lock(g_reclaim_mu);
+        was_base = g_reclaim_base;
+        was_bytes = g_reclaim_bytes;
+        g_reclaim_base = bytes > 0 ? base : nullptr;
+        g_reclaim_bytes = g_reclaim_base != nullptr ? bytes : 0;
+    }
+    // m5n diagnostic: which caller sets or clears the one view the guard can give back
+    basalt::log::info("basalt", "RAM guard view %s by %s: %.2f GiB at %p (was %.2f GiB at %p)",
+                      (bytes > 0 && base != nullptr) ? "registered" : "cleared", (who && *who) ? who : "?",
+                      bytes / 1073741824.0, base, was_bytes / 1073741824.0, was_base);
 #else
-    (void) base, (void) bytes;   // MemAvailable already counts a view's pages
+    (void) base, (void) bytes, (void) who;   // MemAvailable already counts a view's pages
 #endif
 }
 
@@ -569,6 +579,7 @@ void start_ram_guard(uint64_t floor_bytes) {
     std::thread([] {
 #if defined(_WIN32)
         bool logged_reclaim = false;
+        bool logged_no_view = false;
         uint64_t avail_after = 0;   // the reading right after the last give-back
         auto last_reclaim = std::chrono::steady_clock::now();
 #endif
@@ -597,9 +608,20 @@ void start_ram_guard(uint64_t floor_bytes) {
                         logged_reclaim = true;
                     }
                     reclaim_view_now();
+                    const uint64_t before = avail;
                     avail = available_memory();
                     avail_after = avail;
                     last_reclaim = std::chrono::steady_clock::now();
+                    static int logged_after = 0;   // m5n diagnostic: what the first give-backs freed
+                    if (logged_after < 3) {
+                        ++logged_after;
+                        basalt::log::info("basalt", "RAM guard: give-back %llu -> %llu MiB free",
+                                     (unsigned long long) (before >> 20), (unsigned long long) (avail >> 20));
+                    }
+                } else if (!logged_no_view) {
+                    basalt::log::info("basalt", "RAM guard: give-back due at %llu MiB free, but no view is registered",
+                                 (unsigned long long) (avail >> 20));
+                    logged_no_view = true;
                 }
             }
 #endif

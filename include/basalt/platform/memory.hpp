@@ -373,7 +373,7 @@ void release_free_heap();
 /// Windows keeps a view's pages in the process once read and does not count them as available, where Linux counts
 /// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
-void ram_guard_reclaim_view(const void* base, uint64_t bytes);
+void ram_guard_reclaim_view(const void* base, uint64_t bytes, const char* who = "");
 
 /// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
 /// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.

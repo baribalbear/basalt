@@ -427,7 +427,7 @@ void FileExpertSource::close() {
     ram_reads_.store(0);
     file_read_bytes_.store(0);
     file_us_.store(0);
-    basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
+    basalt::platform::ram_guard_reclaim_view(nullptr, 0, "FileExpertSource close");   // before the view is unmapped
     view_.reset();
     platform::close_fd(fd_);
     fd_ = -1;
