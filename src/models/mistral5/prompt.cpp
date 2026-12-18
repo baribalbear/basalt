@@ -161,12 +161,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
         if (avail >= need) break;
         // lending takes slots from every layer, so the staging grows by about two slots for each one a layer gives up
-        const uint64_t short_b = need - avail, ask = need + short_b / 4 + 2 * short_b / (uint64_t) NL;
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(ask);
+        const uint64_t short_b = need - avail, grow = 2 * short_b / (uint64_t) NL;
+        // ask a quarter more, then (lend refuses an ask past all it holds) the bare need: a whole lend may still fund it
+        const bool lent = round < 8 && tier->partial_lend() &&
+                          (tier->lend(need + short_b / 4 + grow) || tier->lend(need + grow));
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
+            const int wider = rows_;
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
-            basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
-                              (unsigned long long) (short_b >> 20));
+            basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for %d)", rows_,
+                              (unsigned long long) (short_b >> 20), wider);
             own = work_bytes(rows_) + kMargin;
             round = -1;
             continue;
