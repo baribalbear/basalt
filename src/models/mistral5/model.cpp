@@ -348,6 +348,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.expert_profile = req.expert_profile;
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     s.lend_homes = true;             // or, where RAM leaves the card homes only, the coldest homes (back from the file)
+    // auto placement leaves one token's routed experts free beside the reserve: the file pages a decode step maps stay in
+    // the working set, and a tier sized to the reserve alone starts under the guard (896 on 48 GB, 2026-12-18)
+    for (const auto& lay : s.layers) s.decode_ram_keep += (uint64_t) std::max(s.top_k, 1) * lay.blob_bytes;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();

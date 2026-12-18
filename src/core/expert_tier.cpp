@@ -213,7 +213,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         free_raw = free_now;
         return free_now > reads.planned_ram_bytes ? free_now - reads.planned_ram_bytes : 0;
     };
-    uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
+    // the decode working set the model asks the auto placement to leave free (ExpertTierSpec::decode_ram_keep); a budget
+    // or a diag count is the user's to choose, and the guard off leaves nothing
+    const uint64_t auto_keep =
+        (ram_reserve > 0 && s_.resident_budget == 0 && s_.diag_tier_ram < 0) ? s_.decode_ram_keep : 0;
+    uint64_t tier_reserve = ram_reserve + auto_keep;   // and the file cache's floor once experts stay in the file
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
@@ -322,7 +326,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             // keep any file-cache requirement beyond it.
             const uint64_t beside = homes_room(main_homes);
             const uint64_t extra = unified ? (keep > beside ? keep - beside : 0) : keep;
-            tier_reserve = ram_reserve + extra;
+            tier_reserve = ram_reserve + auto_keep + extra;
         }
         // On unified memory, carve a small pinned RAM LRU cache from main_homes when experts spill to the file so the
         // async file reader and VRAM promotion stay active (avoiding unpromotable synchronous mmap faults).
@@ -357,7 +361,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
                         : (uint64_t) (homes_.ram + 1) * one_each_ram;
-    const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+    // (the guard's line: the decode keep is left free above it, not part of it)
+    const uint64_t ram_floor = tier_reserve - auto_keep + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+    if (auto_keep > 0)
+        basalt::log::info("basalt generate", "RAM tier leaves %.1f GiB free beside the reserve for the decode's file pages",
+                          (double) auto_keep / 1073741824.0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
     // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
     const uint64_t planned_before = reads.planned_ram_bytes;

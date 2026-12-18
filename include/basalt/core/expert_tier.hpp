@@ -88,6 +88,10 @@ struct ExpertTierSpec {
     }
     int expert_cache = 0;
     uint64_t resident_budget = 0;
+    /// RAM the auto placement (no resident_budget, no diag_tier_ram, the guard on) leaves free beside the reserve for the
+    /// pages a decode step maps from the file: a model whose experts stay in the file sets it (Mistral 5); 0 keeps the
+    /// plan as before.
+    uint64_t decode_ram_keep = 0;
     int pool_workers = 0;
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
