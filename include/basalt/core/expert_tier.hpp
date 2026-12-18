@@ -135,6 +135,10 @@ struct ExpertTierSpec {
     /// has no copies to give; they have no RAM place, so restore() reads them back from the pack's file mapping. Only
     /// where every expert has a host blob (some experts stay in the file) and no second card holds homes.
     bool lend_homes = false;
+    /// Refills from the file go around the file cache whenever the tier sizes itself (no budget or diag count), not only
+    /// for a split stage or peer cards: cached reads of a file that is also mapped grow the system cache outside the
+    /// process, where the RAM guard cannot give it back (m5n9 auto: cache 69 -> 5456 MiB, stop at 1612 tokens).
+    bool refill_uncached = false;
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
