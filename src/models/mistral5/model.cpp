@@ -626,6 +626,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
+    s.refill_uncached = true;        // SSD expert reads skip the system file cache, which the RAM guard cannot give back
     s.lend_homes = true;             // or, where RAM leaves the card homes only, the coldest homes (back from the file)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
