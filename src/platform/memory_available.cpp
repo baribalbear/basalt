@@ -531,9 +531,11 @@ constexpr uint64_t kReclaimChunk = 256ull << 20;    // bytes given back per lock
 std::mutex g_reclaim_mu;                            // held per chunk, so a withdrawn view is not touched afterwards
 const void* g_reclaim_base = nullptr;
 uint64_t g_reclaim_bytes = 0;
+std::atomic<bool> g_view_credit_stale{false};   // a give-back ran: view_credit() samples again instead of its cache
 
 // Gives the registered view back in chunks, releasing the lock between them so a withdrawal waits for one chunk.
 void reclaim_view_now() {
+    g_view_credit_stale.store(true);
     const void* base;
     uint64_t bytes;
     {
@@ -550,32 +552,54 @@ void reclaim_view_now() {
 
 // The view's pages in this process's working set: clean file pages the OS trims on its own under pressure, so the guard
 // counts them free rather than as other programs' memory, and gives the view back only when that total runs low (a
-// give-back of pages a read touches again only refaults them, m5n 2026-12-18). Approximated by the shared working set
-// (PROCESS_MEMORY_COUNTERS_EX2, Windows 10 1809+; the struct is spelled out so an older SDK still builds); 0 without a view.
-struct PmcEx2 {
-    DWORD cb;
-    DWORD PageFaultCount;
-    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage,
-        QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage, PrivateWorkingSetSize;
-    ULONG64 SharedCommitUsage;
-};
+// give-back of pages a read touches again only refaults them, m5n 2026-12-18). Measured on the view's own range only: the
+// shared working set (m5n6) also held the file-mapped RAM tier, so the guard never gave back (m5n7). QueryWorkingSetEx on
+// kViewSamples evenly spaced pages (offset turns each call, so a stride that lines up with the expert layout does not
+// bias it), resident fraction x view bytes; refreshed at most every 250 ms; 0 without a view.
+constexpr size_t kViewSamples = 8192;
+constexpr uint64_t kViewPage = 4096;
 uint64_t view_credit() {
+    const uint8_t* base;
+    uint64_t bytes;
     {
         std::lock_guard<std::mutex> lock(g_reclaim_mu);
-        if (g_reclaim_base == nullptr) return 0;
+        base = static_cast<const uint8_t*>(g_reclaim_base);
+        bytes = g_reclaim_bytes;
     }
-    PmcEx2 pmc{};
-    pmc.cb = sizeof pmc;
-    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc) ||
-        pmc.WorkingSetSize <= pmc.PrivateWorkingSetSize)
+    static std::mutex mu;
+    static const void* cached_base = nullptr;
+    static uint64_t cached = 0;
+    static std::chrono::steady_clock::time_point cached_at{};
+    static uint64_t turn = 0;
+    static bool logged = false;
+    std::lock_guard<std::mutex> lock(mu);
+    if (base == nullptr || bytes < kViewPage) {
+        cached_base = nullptr;
         return 0;
-    const uint64_t shared = (uint64_t) (pmc.WorkingSetSize - pmc.PrivateWorkingSetSize);
-    uint64_t cap;
-    {
-        std::lock_guard<std::mutex> lock(g_reclaim_mu);
-        cap = g_reclaim_bytes;
     }
-    return std::min(shared, cap);
+    const auto now = std::chrono::steady_clock::now();
+    if (!g_view_credit_stale.exchange(false) && cached_base == base && now - cached_at < std::chrono::milliseconds(250))
+        return cached;
+    const uint64_t pages = bytes / kViewPage;
+    const size_t n = (size_t) std::min<uint64_t>(kViewSamples, pages);
+    const uint64_t stride = pages / n;   // in pages, >= 1
+    const uint64_t shift = stride > 1 ? (++turn * 7919u) % stride : 0;
+    static std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws;
+    ws.assign(n, PSAPI_WORKING_SET_EX_INFORMATION{});
+    for (size_t i = 0; i < n; ++i)
+        ws[i].VirtualAddress = const_cast<uint8_t*>(base + ((uint64_t) i * stride + shift) * kViewPage);
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), ws.data(), (DWORD) (n * sizeof ws[0]))) return cached_base == base ? cached : 0;
+    size_t resident = 0;
+    for (size_t i = 0; i < n; ++i) resident += ws[i].VirtualAttributes.Valid ? 1 : 0;
+    cached = (uint64_t) ((double) bytes * (double) resident / (double) n);
+    cached_base = base;
+    cached_at = now;
+    if (!logged) {   // m5n: one timing line, to check the sampling cost on lair
+        logged = true;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
+        basalt::log::info("basalt", "RAM guard: view sample %zu pages, %zu resident, %.2f ms", n, resident, ms);
+    }
+    return cached;
 }
 #endif
 }  // namespace
