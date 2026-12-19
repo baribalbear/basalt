@@ -96,7 +96,8 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     core::ExpertTier::Reserve res;
     res.copies = sizing.need - sizing.lendable;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    res.homes = sizing.need + sizing.prompt_room;
+    // m5n: a prompt lends the coldest homes (lend_homes), so the homes plan holds no prompt room out of the card.
+    res.homes = sizing.need;
     res.per_off = sizing.prompt_room ? 2 * sizing.slot : 0;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
@@ -725,7 +726,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
     // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
     // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
-    if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
+    if (tier_->main_card_homes() == 0 || tier_->lends_homes()) prompt_reserve_bytes_ = 0;   // m5n: lent homes are the prompt's room
     if (prompt_reserve_bytes_ > 0) {
         int max_off = 0;
         const int layers = (int) pack_.experts.size();
