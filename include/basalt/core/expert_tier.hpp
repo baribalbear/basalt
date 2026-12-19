@@ -376,6 +376,8 @@ public:
     int peer_homes() const { return homes_.peer; }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
+    /// ExpertTierSpec::lend_homes in effect: homes on the main card, the file mapping behind every expert, no second card.
+    bool lends_homes() const { return s_.lend_homes && homes_.main > 0 && homes_.file > 0 && peers_.empty(); }
     /// The tables `locate` and `host_blob` answer from: each [layer * n_expert + e]'s card slot (or -1) and pinned RAM slot
     /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
     /// it took when it last rebuilt that view.
@@ -510,8 +512,6 @@ private:
     bool restore(bool ranked_too);
     void restore_enqueue(bool ranked_too);
     bool bulk_place(int layer, int e);
-    /// ExpertTierSpec::lend_homes in effect: homes on the main card, the file mapping behind every expert, no second card.
-    bool lends_homes() const { return s_.lend_homes && homes_.main > 0 && homes_.file > 0 && peers_.empty(); }
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
