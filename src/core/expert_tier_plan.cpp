@@ -970,7 +970,27 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
 
 void ExpertTier::grow_start() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
-    const int64_t n = ext_n_;
+    // m5n H: the start plans ext_n_ once, but KV cells that grew past the start window since can leave the card short of
+    // all of them. Open as many as the free memory holds now (like reclaim()'s base reopen), not all or none.
+    int64_t n = ext_n_;
+    {
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (core::device_memory(-1, free_b, total_b, why)) {
+            const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+            int64_t fit = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+            if (any_per_expert()) fit = std::max(fit, fit_tiered_ext_slots(free_b, room, free_floor_, ext_n_));
+            n = std::min(fit, ext_n_);
+            if (n < 1) {
+                basalt::log::info(s_.area.c_str(), "VRAM expert tier opens none of its %lld slots per layer beside the prompt workspaces (%lld MiB free)",
+                                  (long long) ext_n_, (long long) (free_b >> 20));
+                return;
+            }
+            if (n < ext_n_)
+                basalt::log::info(s_.area.c_str(), "VRAM expert tier opens %lld of its %lld slots per layer beside the prompt workspaces (%lld MiB free)",
+                                  (long long) n, (long long) ext_n_, (long long) (free_b >> 20));
+        }
+    }
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;
