@@ -49,7 +49,18 @@ bool Request::leave_in_slot() {
 Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
-    if (!cancelled) {
+    // A read that reached its end and was cancelled before its first decode window (a client whose timer runs out
+    // as a long prompt completes) leaves the session exactly at the end of the read: keep it, so the retry resumes
+    // there instead of rereading from the last checkpoint
+    const bool read_whole = cancelled && yielded_at < 0 && windows == 0 && produced_n == 0 && fold_p0 > resume &&
+                            runtime_.pp_reached == fold_p0 && runtime_.o.prompt_cache > 0;
+    if (read_whole) {
+        consumed.clear();
+        for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
+        basalt::log::info("basalt serve", "a cancelled prompt read had reached its end: the slot keeps its %lld tokens",
+                          (long long) fold_p0);
+    }
+    if (!cancelled || read_whole) {
         // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
         // (the checkpoints taken while reading it are still good)
         runtime_.live.swap(consumed);
@@ -59,7 +70,7 @@ Flow Request::complete() {
     runtime_.ckd_finish();
     // A stopped read still owns the cells before its completed checkpoints. Rewind its running state before its
     // slot keeps them, rather than holding those checkpoints with an invalid live conversation (which no park moves out).
-    if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+    if (cancelled && !read_whole && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
