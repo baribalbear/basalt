@@ -529,6 +529,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     verify_rows_ = sz.verify_rows;
     kv_pool_[0].pool.set_budget(sz.pool);
     const uint64_t need = sz.need, cells = sz.cells;
+    // m5n G: a tier that lends homes (one card, not frozen) holds free beside it only the cells of a start window; the
+    // cells past it map as the context grows (Session::ensure), out of the tier's slots. The pool budget stays the whole
+    // context's, and the check below still asks the card for all of it.
+    const bool start_window = req.gpus.cards.size() <= 1 && !req.diag_tier_frozen && want > kDefaultContext;
+    Sizing tier_sz = sz;
+    if (start_window) tier_sz.need = need - cell_bytes(g, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
+    const uint64_t tier_need = tier_sz.need;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
@@ -546,7 +553,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!vhead_scr_) return fail("the verify head's 2-bit copy: " + std::to_string(pb >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) V, (double) pb / (double) kMiB);
     }
-    if (!open_tier(req, sz, reads, err)) return fail(err);
+    if (!open_tier(req, tier_sz, reads, err)) return fail(err);
+    if (start_window)
+        basalt::log::info("basalt mistral5", "tier room: KV cells of %lld positions free beside the tier (%.0f MiB less than the context's)%s",
+                          (long long) kDefaultContext, (double) (need - tier_need) / 1048576.0,
+                          tier_->lends_homes() ? "" : "; WARNING: the tier lends no homes, a long context may be refused");
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
