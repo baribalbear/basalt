@@ -47,7 +47,8 @@ class ChatRoutes:
             req.get("parallel_tool_calls") is not False), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         stop_strings(req)                                 # likewise a bad stop
-        self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
+        beat_id = "chatcmpl-" + uuid.uuid4().hex[:24]
+        self._open_live(beat_id, req)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
@@ -63,11 +64,18 @@ class ChatRoutes:
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
         self._sse()
+        # clients' idle timers count data chunks, not SSE comments (pi-ai: "stream idle timeout after
+        # 300000ms" during a long prompt read), so a keep-alive is an empty-delta chunk
+        beat = {"id": beat_id, "object": "chat.completion.chunk", "created": int(time.time()),
+                "model": req.get("model") or "", "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
         try:
             for c in chunks:
                 if c is None:
-                    self.wfile.write(b": keep-alive\n\n")      # SSE comment
+                    self.wfile.write(b"data: " + json.dumps(beat).encode() + b"\n\n")
                 else:
+                    if isinstance(c, dict):
+                        beat["id"] = c.get("id", beat["id"])
+                        beat["model"] = c.get("model", beat["model"])
                     self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
@@ -295,7 +303,8 @@ class ChatRoutes:
         try:
             for item in events:
                 if item is None:
-                    self.wfile.write(b": keep-alive\n\n")
+                    # an Anthropic ping event: clients' idle timers count events, not SSE comments
+                    self.wfile.write(b'event: ping\ndata: {"type": "ping"}\n\n')
                 else:
                     name, e = item
                     self.wfile.write(f"event: {name}\n".encode() + b"data: " +
