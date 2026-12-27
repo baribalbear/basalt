@@ -331,6 +331,26 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
     return mat(name, rows, K, reads, file, nv, err);
 }
 
+// The device bytes the start's weights take, from the pack's tensor table alone: every tensor but the drafter's and the
+// tower's (staged in RAM), BF16 norms at their fp32 factors, plus the drafter's when it runs and the rotary tables.
+// The dry run (plan_memory) and the load (plan) both size from this, so they agree on what fits.
+uint64_t weight_estimate_bytes(const Pack& pack, bool draft, int64_t context) {
+    uint64_t n = 0;
+    for (const auto& [name, t] : pack.tensors) {
+        if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
+        if (t.type == kTypeBF16) {   // a norm: its fp32 factors
+            n += core::cuda_malloc_bytes(t.bytes * 2);
+            continue;
+        }
+        if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
+        n += core::cuda_malloc_bytes(t.bytes);
+    }
+    if (draft) n += drafter_card_bytes(pack);
+    n += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(pack.geo.hd) * 4) +
+         core::cuda_malloc_bytes((uint64_t) rope_hi_floats(pack.geo.hd, context) * 4);
+    return n;
+}
+
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
                       int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split, bool has_stq_drafter,
                       bool drafter_blas) {
@@ -431,6 +451,16 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0, true);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
+    } else {
+        // One card: refuse before allocating anything when the weights alone do not fit what is free, instead of
+        // running out of device memory partway through the layers. A split sizes itself in split_fit.
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+            const uint64_t weights = weight_estimate_bytes(pack_, req.draft && g.draft.layers > 0, want);
+            if (weights > free_b)
+                return {model::Status::Error, "museglimmer: out of device memory for " + std::to_string(weights >> 20) +
+                                              " MiB of weights, " + std::to_string(free_b >> 20) + " MiB are free"};
+        }
     }
     // `auto` on one card starts as `--kv-resident 0`, every cell in VRAM; the free memory measured beside the placed weights
     // decides below whether global layers spill.
@@ -797,8 +827,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (auto r = measure(); !r.ok()) return r;
     }
     reads.append(card_reads);
-    if (one_conv > free_b)
-        return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, one_conv, spare + vision_extra, free_b))};
+    if (one_conv > free_b) {
+        std::string advice = "lower --max-context";
+        if (want > 1024) {   // even the smallest context: no context fits, so say what to change instead
+            const uint64_t min_conv =
+                shared_bytes(g, 1024, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows()) + spare + vision_extra +
+                kSessionOwn + conv_bytes(g, 1024, kv_, has_drafter(), verify_rows());
+            if (min_conv > free_b)
+                advice = "no context fits: even 1,024 needs " + std::to_string(min_conv >> 20) + " MiB" +
+                         (has_drafter() ? "; try --spec 0 (no drafter) or a larger card" : "; use a larger card");
+        }
+        return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
+                                                            " MiB, " + std::to_string(free_b >> 20) + " MiB available; " + advice)};
+    }
     ctx_ = want;
     floor_extras_ = {0};
     std::string mix_err;
