@@ -265,6 +265,35 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     return m.scale != nullptr;
 }
 
+bool MuseGlimmerModel::exl3_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+                                Exl3Mat& m, std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || !exl3_type(t->type, m.k2) || t->section != "exl3" || t->bytes != exl3_blob_bytes(rows, K, m.k2) ||
+        t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
+        err = name + ".weight" + (t ? " is not an EXL3 mul1 blob [" + std::to_string(rows) + "][" + std::to_string(K) +
+                                      "]" : " is missing");
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = p;
+    it.device = load_dev_;
+    reads.add(it);
+    m.blob = static_cast<uint8_t*>(p);
+    m.rows = rows;
+    m.K = K;
+    m.bytes = t->bytes;
+    weight_bytes_ += t->bytes;
+    return true;
+}
+
 // An 8-bit pack's matrix: its MXFP8 blocks as stored, one read; no tensor scale.
 bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
                                std::string& err, bool host, void* dst) {
@@ -372,9 +401,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
-    if (pack_.has_exl3)
-        return {model::Status::Error, "museglimmer: EXL3 mul1 packs load and validate, but the EXL3 decode kernel "
-                                      "is not yet built; convert to the NVFP4 or MXFP8 pack instead"};
+    if (pack_.has_exl3 && req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1)
+        return {model::Status::Error, "museglimmer: EXL3 packs run on one card for now; use a single GPU"};
     adapter::Cost adapter_cost;
     if (!req.adapters.empty()) {   // read before any weight moves
         if (const char* off = no_adapters(pack_, req); off != nullptr) return {model::Status::Error, core::refuse_settings(off)};
@@ -437,7 +465,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
                     : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
         // With device KV, `auto` included, leave a resident input table until the other allocations reveal the actual remaining VRAM.
-        defer_embd = (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
+        defer_embd = !pack_.has_exl3 && (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
     }
 
     // Keep the input first in the file reads even when its allocation comes last.
@@ -448,8 +476,29 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return pack_.mx8 ? mx8_mat(name, Vr, E, dst, index, m, err, host) : mat(name, Vr, E, dst, index, m, err, host);
     };
     const auto load_embd = [&] { return load_vocab("token_embd", reads, file, embd_, placement.map_embd_host); };
-    if (!defer_embd && !load_embd()) return fail(err);
-    if (!load_vocab("output", head_reads, head_file, head_, false)) return fail(err);
+    if (pack_.has_exl3) {
+        // the embedding is BF16 as stored, padded with zero rows; the head is an EXL3 blob
+        const TensorRef* et = pack_.find("token_embd.weight");
+        if (!et || et->type != kTypeBF16 || et->bytes != (uint64_t) Vr * (uint64_t) E * 2) {
+            err = "token_embd.weight is not BF16 [" + std::to_string(Vr) + "][" + std::to_string(E) + "]";
+            return fail(err);
+        }
+        void* p = device_buf(et->bytes);
+        if (!p) return fail("out of device memory loading token_embd");
+        core::LoadItem it;
+        it.file = file;
+        it.off = et->offset;
+        it.bytes = et->bytes;
+        it.dev = p;
+        it.device = load_dev_;
+        reads.add(it);
+        embd_bf16_ = static_cast<uint16_t*>(p);
+        weight_bytes_ += et->bytes;
+        if (!exl3_mat("output", Vr, E, reads, file, head_exl3_, err)) return fail(err);
+    } else {
+        if (!defer_embd && !load_embd()) return fail(err);
+        if (!load_vocab("output", head_reads, head_file, head_, false)) return fail(err);
+    }
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -546,12 +595,22 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
             LayerSlab slab;
-            const bool packed = make_layer_slab(pack_, l, slab);
+            const bool packed = !pack_.has_exl3 && make_layer_slab(pack_, l, slab);
             if (pack_.mx8 && !packed) {
                 err = b + "invalid MXFP8 projection layout";
                 return false;
             }
-            if (packed) {
+            if (pack_.has_exl3) {
+                if (!exl3_mat(b + "attn_q", qd, E, layer_reads, layer_file, w.exl3_q, err) ||
+                    !exl3_mat(b + "attn_gate", qd, E, layer_reads, layer_file, w.exl3_gate, err) ||
+                    !exl3_mat(b + "attn_k", kd, E, layer_reads, layer_file, w.exl3_k, err) ||
+                    !exl3_mat(b + "attn_v", kd, E, layer_reads, layer_file, w.exl3_v, err) ||
+                    !exl3_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.exl3_o, err) ||
+                    !exl3_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.exl3_ffn_gate, err) ||
+                    !exl3_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.exl3_ffn_up, err) ||
+                    !exl3_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.exl3_ffn_down, err))
+                    return false;
+            } else if (packed) {
                 uint8_t* dbase = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
                 if (!dbase) {
                     err = "out of device memory loading layer " + std::to_string(l);
@@ -591,7 +650,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
                 !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
                 return false;
-            if (pack_.mx8) continue;   // no static activation scales: the prompt path rounds an 8-bit pack's rows per block
+            if (pack_.mx8 || pack_.has_exl3) continue;   // no static activation scales in an 8-bit or EXL3 pack
             const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
             const bool need_down_scale = !w.stq_down.blob;
             if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
@@ -742,7 +801,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                            least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
                            host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
-    const char* fmt = pack_.stq_trunk() ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
+    const char* fmt = pack_.has_exl3 ? "EXL3 mul1" : pack_.stq_trunk() ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
     const int globals = global_layers(g), spilled = host_vmm_layers();
     if (kv_auto && !kv_host_vmm_)
         basalt::log::info("basalt museglimmer", "host-VMM auto: the whole KV fits, all %d global layers in VRAM", globals);

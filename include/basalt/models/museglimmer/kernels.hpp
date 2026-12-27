@@ -258,6 +258,9 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
 /// times the UE8M0 scale of its 32 values.
 void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
                     bool norm = true);
+/// embed_rows over a BF16 table [n_rows][width] as stored (an EXL3 pack's token embedding).
+void embed_rows_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                     bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed

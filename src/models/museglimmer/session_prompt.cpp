@@ -90,7 +90,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int64_t a = std::max(s.pos, at), b = std::min(s.pos + s.n_rows, at + n);
             if (a < b) pics.push_back({(int) (a - at), (int) (b - a), s.rows + (size_t) (a - s.pos) * g_.n_embd});
         }
-        if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
+        if (((at + n - 1) % grid >= kRows || !pics.empty()) && !m_.pack().has_exl3) {   // the prompt path (EXL3 has no prompt kernel yet: decode windows)
             const int left = r.n_tokens - t0 - n;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
             const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;

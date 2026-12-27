@@ -98,6 +98,7 @@ struct Shared {
     float* mx_in = nullptr;                                              // an 8-bit pack's, for act_h: a product's bf16 rows widened [R][max(E, qd)]
     void* mx_q = nullptr;                                                // a product's input as Q8_1 blocks [R][max(E, qd, n_ff)]
     float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
+    float* exl3_gu = nullptr;                                            // an EXL3 pack's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)

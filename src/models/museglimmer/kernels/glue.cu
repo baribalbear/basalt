@@ -324,6 +324,34 @@ void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int w
     check("embed_rows_mx8");
 }
 
+__global__ void __launch_bounds__(kThreads) embed_bf16_kernel(const uint16_t* __restrict__ table,
+                                                               const int32_t* __restrict__ tokens, int width, float eps,
+                                                               bool norm, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    extern __shared__ float row[];
+    const int r = blockIdx.x;
+    const uint16_t* src = table + (int64_t) tokens[r] * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        row[i] = bk::f32_from_bf16(src[i]);
+        ss += row[i] * row[i];
+    }
+    const float inv = norm ? 1.0f / sqrtf(block_sum(ss) / (float) width + eps) : 1.0f;
+    for (int i = threadIdx.x; i < width; i += kThreads) out[(size_t) r * width + i] = row[i] * inv;
+}
+
+void embed_rows_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                     bool norm) {
+    if (rows <= 0) return;
+    if (width % 32) throw std::invalid_argument("museglimmer embed_rows_bf16: a width not a multiple of 32");
+    const size_t smem = (size_t) width * sizeof(float);
+    cudaFuncSetAttribute(embed_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    bk::launch_pdl(embed_bf16_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, tokens,
+                   width, eps, norm, out);
+    check("embed_rows_bf16");
+}
+
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
     if (width > kHeld * kThreads) basalt::throw_invalid("museglimmer add_norm: a row wider than 8192");

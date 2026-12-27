@@ -26,7 +26,7 @@ namespace {
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
                 bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false,
-                bool has_stq_drafter = false) {
+                bool has_stq_drafter = false, bool has_exl3 = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
@@ -38,7 +38,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.mx_in = f(R * std::max<int64_t>(E, qd));
         s.mx_q = a(bk::native_q8_1_bytes((int) std::max<int64_t>({E, qd, (int64_t) g.n_ff}), (int) R));
         s.mx_gu = f(2 * R * g.n_ff);
-    } else {
+    }
+    if (has_exl3) s.exl3_gu = f(2 * R * g.n_ff);
+    if (!mx8) {
         s.act_h = a(wg::act_bytes(g.n_ff));
     }
     // A lone text split keeps its prompt buffers resident and stages host KV separately.
@@ -164,10 +166,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     {
         Shared s;
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.stq_trunk(), pack.mx8,
-                   kv_stage, slots, text_split, split, pack.stq_drafter());
+                   kv_stage, slots, text_split, split, pack.stq_drafter(), pack.has_exl3);
         if (sessions > 1)
             lay_shared(s, g, kRows, 1, count, Shared::Role::Side, use_draft, pack.stq_trunk(), pack.mx8, 0, 0, false, split,
-                       pack.stq_drafter());
+                       pack.stq_drafter(), pack.has_exl3);
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
@@ -216,7 +218,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().stq_trunk(), m.pack().mx8, kv_stage,
-               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), m.pack().stq_drafter());
+               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), m.pack().stq_drafter(), m.pack().has_exl3);
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;

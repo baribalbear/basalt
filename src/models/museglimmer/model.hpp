@@ -13,6 +13,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/exl3_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -140,6 +141,8 @@ struct LayerWeights {
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
+    Exl3Mat exl3_q, exl3_gate, exl3_k, exl3_v, exl3_o, exl3_ffn_gate, exl3_ffn_up, exl3_ffn_down;
+    ///< non-null blob when that projection is EXL3 mul1 (the pack stores q, gate, k, v separately, not stacked)
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
@@ -166,6 +169,7 @@ using basalt::kernels::stq_rms_norm_f32;
 inline StqDenseMat dense_of(const StqMat& m) {
     return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
 }
+inline Exl3DenseMat exl3_of(const Exl3Mat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.k2}; }
 
 /// One device slab holds a layer's projections at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
 /// MXFP8 stacks gate and up at off_gate, so off_up equals off_down.
@@ -306,6 +310,8 @@ public:
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
+    const uint16_t* embd_bf16() const { return embd_bf16_; }  ///< the EXL3 pack's BF16 token embedding
+    const Exl3Mat& head_exl3() const { return head_exl3_; }   ///< the EXL3 pack's output head
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
@@ -402,6 +408,8 @@ private:
     uint64_t host_selector_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    Exl3Mat head_exl3_;                    ///< the output head, when the pack is EXL3 (head_ stays empty)
+    const uint16_t* embd_bf16_ = nullptr;  ///< the token embedding, BF16 as stored, when the pack is EXL3
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
@@ -436,6 +444,7 @@ private:
 /// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
+    if (m.pack().has_exl3) embed_rows_bf16(m.embd_bf16(), tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     const Mat& em = m.embedding();
     if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);

@@ -224,9 +224,14 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    if (m_.pack().has_exl3) {
+        exl3_dense_gemm(exl3_of(m_.head_exl3()), x.act, true, x.hraw, m_.head_exl3().rows, head, stream_);
+    } else {
+        const Mat& hm = m_.head();
+        product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    }
+    softcap_rows(x.hraw, m_.pack().has_exl3 ? m_.head_exl3().rows : m_.head().rows, head, g_.n_vocab, g_.out_mult,
+                 g_.softcap, logits, stream_);
 }
 
 // Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.
@@ -327,7 +332,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        if (w.exl3_q.blob) {
+            exl3_dense_gemm(exl3_of(w.exl3_q), x.act, true, x.qg, QG, rows, st);
+            exl3_dense_gemm(exl3_of(w.exl3_gate), x.act, true, x.qg + qd, QG, rows, st);
+            exl3_dense_gemm(exl3_of(w.exl3_k), x.act, true, x.qg + 2 * qd, QG, rows, st);
+            exl3_dense_gemm(exl3_of(w.exl3_v), x.act, true, x.qg + 2 * qd + kd, QG, rows, st);
+        } else if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
@@ -386,14 +396,20 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         if (paired) capture_heads(*share, a, l, rows, st);
         else attn_rows(a, qd, rows, st);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
-        if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        if (w.exl3_o.blob) exl3_dense_gemm(exl3_of(w.exl3_o), x.act, true, x.tmp, E, rows, st);
+        else if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (m_.pack().mx8) {
+        if (w.exl3_ffn_gate.blob) {
+            exl3_dense_gemm(exl3_of(w.exl3_ffn_gate), x.act, true, x.exl3_gu, g_.n_ff, rows, st);
+            exl3_dense_gemm(exl3_of(w.exl3_ffn_up), x.act, true, x.exl3_gu + (size_t) x.R * g_.n_ff, g_.n_ff, rows, st);
+            exl3_swiglu(x.exl3_gu, x.exl3_gu + (size_t) x.R * g_.n_ff, static_cast<uint16_t*>(x.act_h), rows, g_.n_ff, st);
+            exl3_dense_gemm(exl3_of(w.exl3_ffn_down), x.act_h, true, x.mlp, E, rows, st);
+        } else if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob &&
                    (touched(l, At::MlpGate) || touched(l, At::MlpUp) || touched(l, At::Down))) {
