@@ -12,8 +12,9 @@ non-mul1 codebook or a short tensor is refused before anything is written.
   exl3               one blob per projection: trellis uint16 [K/16][rows/16][words] as stored, then suh fp16
                      [K], then svh fp16 [rows]; type 228 + k2 (k2 = 2 x bits per weight, 2..16), shape [K, rows]
   exl3.layout        "# exl3 mul1 v1" header, then one line per blob: name, k2, K, rows, offset, bytes
-  gguf               token_embd.weight (BF16 as stored, padded with zero rows to a multiple of 128), the norms
-                     BF16 as stored, and the v.* / dflash.* tensors when --vision-from / --drafter are given
+  gguf               token_embd.weight (BF16 as stored, padded with zero rows to a multiple of 128; with
+                     --embedding-from, the NVFP4 release's embedding as NVFP4_PLANES instead, byte for byte), the
+                     norms BF16 as stored, and the v.* / dflash.* tensors when --vision-from / --drafter are given
   meta.exl3          format, codebook, tile order and the source checkpoint
 
 Needs numpy.
@@ -157,14 +158,23 @@ def plan_blobs(ck: M.Checkpoint, g: M.Geometry) -> list[Blob]:
     return blobs
 
 
-def gguf_plan(ck: M.Checkpoint, g: M.Geometry, dck: M.Checkpoint | None, vck: M.Checkpoint | None) -> M.Plan:
+def gguf_plan(ck: M.Checkpoint, g: M.Geometry, dck: M.Checkpoint | None, vck: M.Checkpoint | None,
+              eck: M.Checkpoint | None = None) -> M.Plan:
     """The gguf section: the token embedding and the norms as stored, plus the drafter and the tower when given.
-    The projections and the head live in the exl3 section, not here."""
+    The projections and the head live in the exl3 section, not here. With `eck` (the NVFP4 release), the embedding
+    is that release's NVFP4 embedding as stored, not the EXL3 checkpoint's BF16 one: nothing is requantized, the
+    codes are copied byte for byte."""
     plan = object.__new__(M.Plan)
     plan.ck, plan.g, plan.items = ck, g, []
-    # the embedding is BF16 as stored: copy its rows whole, padded with zero rows to a multiple of 128
-    plan.add("token_embd.weight", "BF16", [g.h, M.pad128(g.n_vocab)], lambda: _embed_bytes(ck, g), "as_stored",
-             [M.TEXT + "embed_tokens.weight"])
+    if eck is not None:
+        if eck.text.get("hidden_size") != g.h or eck.text.get("vocab_size") != g.n_vocab:
+            raise S.ConvertError("--embedding-from: the NVFP4 release's hidden_size / vocab_size differ from the "
+                                 "EXL3 checkpoint's")
+        plan.fp4("token_embd", [M.TEXT + "embed_tokens"], g.h, ck=eck)
+    else:
+        # the embedding is BF16 as stored: copy its rows whole, padded with zero rows to a multiple of 128
+        plan.add("token_embd.weight", "BF16", [g.h, M.pad128(g.n_vocab)], lambda: _embed_bytes(ck, g), "as_stored",
+                 [M.TEXT + "embed_tokens.weight"])
     plan.norm("output_norm.weight", M.TEXT + "norm.weight")
     for l in range(g.n_layers):
         L, b = f"{M.TEXT}layers.{l}.", f"blk.{l}."
@@ -218,7 +228,7 @@ def model_kv(ck: M.Checkpoint, g: M.Geometry, name: str, dg=None, vck=None) -> d
     return kv
 
 
-def meta_json(a, ck: M.Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, vck=None) -> dict:
+def meta_json(a, ck: M.Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, vck=None, eck=None) -> dict:
     meta = {
         "format": "basalt", "version": 2, "name": name, "arch": M.ARCH,
         "converter": {"tool": "tools/convert/convert.py", "module": "checkpoint_museglimmer_exl3.py"},
@@ -230,7 +240,9 @@ def meta_json(a, ck: M.Checkpoint, kv: dict, tens: dict, name: str, fingerprint,
             "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
             "exl3": "EXL3 mul1 trellis blobs in the `exl3` section (trellis as stored, then suh and svh fp16), "
                     "type 228 + k2 (k2 = 2 x bits per weight); token embedding and norms BF16 as stored; the "
-                    "vision tower and the drafter, when present, are the NVFP4 release's bytes",
+                    "vision tower and the drafter, when present, are the NVFP4 release's bytes"
+                    + ("; the token embedding is the NVFP4 release's NVFP4_PLANES as stored (--embedding-from), "
+                       "not the EXL3 checkpoint's BF16 one" if eck is not None else ""),
             "norms": "BF16 as stored (the engine applies 1 + w for a layer's centered norms)",
         },
         "exl3": {"format": "exl3 mul1 v1", "codebook": "mul1", "mul1": f"0x{X.MUL1_MULT:08x}",
@@ -240,6 +252,14 @@ def meta_json(a, ck: M.Checkpoint, kv: dict, tens: dict, name: str, fingerprint,
         meta["drafter"] = D.record(dck, fingerprint)
     if vck is not None:
         meta["vision"] = V.record(vck, fingerprint)
+    if eck is not None:
+        meta["embedding"] = {"dir": eck.dir.name,
+                             "config_sha256": hashlib.sha256((eck.dir / "config.json").read_bytes()).hexdigest(),
+                             "sources": [{"path": p.name, "size": p.stat().st_size,
+                                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
+                                         for p in eck.shards],
+                             "bits": "token_embd: NVFP4_PLANES from the NVFP4 release as stored (codes as stored, "
+                                     "block scales tiled, weight_scale_2 as token_embd.scale); nothing requantized"}
     return meta
 
 
@@ -260,8 +280,9 @@ def build(a, Job, fingerprint, die) -> None:
         g = _geometry(ck)
         dck = M.Checkpoint(a.drafter, single=True) if D.present(a) else None
         vck = M.Checkpoint(a.vision_from) if getattr(a, "vision_from", None) else None
+        eck = M.Checkpoint(a.embedding_from) if getattr(a, "embedding_from", None) else None
         blobs = plan_blobs(ck, g)
-        plan = gguf_plan(ck, g, dck, vck)
+        plan = gguf_plan(ck, g, dck, vck, eck)
         name = a.name or "Muse Glimmer 1.5 30B EXL3"
         kv = model_kv(ck, g, name, plan.dg, plan.vck)
     except S.ConvertError as e:
@@ -292,7 +313,7 @@ def build(a, Job, fingerprint, die) -> None:
                                                  "shape": [b.K, b.rows], "bytes": b.nbytes, "offset": off,
                                                  "k2": b.k2, "section": "exl3"}
             job.bytes("exl3.layout", layout_text(blobs, xoffs).encode())
-            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, plan.vck)
+            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, plan.vck, eck)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
         w.close()
         ok = True

@@ -692,6 +692,9 @@ def main():
                          "that section in place of PACK's")
     ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
                     "vision tower the 8-bit pack carries, byte for byte")
+    ap.add_argument("--embedding-from", metavar="DIR", help="with an EXL3 Muse Glimmer --checkpoint: the NVFP4 release "
+                    "whose token embedding the pack carries as NVFP4_PLANES, byte for byte, instead of the EXL3 "
+                    "checkpoint's BF16 embedding")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -712,6 +715,10 @@ def main():
         ap.error(f"missing input: {a.vision_from}")
     if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
         ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
+    if a.embedding_from and not Path(a.embedding_from).is_dir():
+        ap.error(f"missing input: {a.embedding_from}")
+    if a.embedding_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
+        ap.error("--embedding-from DIR goes with an EXL3 Muse Glimmer --checkpoint")
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
@@ -897,9 +904,12 @@ def main():
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
-                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")
+                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --embedding-from, "
+                         "--name, --workers and --force")
             import json as _json
             _q = _json.loads((Path(a.checkpoint) / "config.json").read_text(encoding="utf-8")).get("quantization_config") or {}
+            if a.embedding_from and _q.get("quant_method") != "exl3":
+                ap.error("--embedding-from DIR goes with an EXL3 Muse Glimmer --checkpoint")
             if _q.get("quant_method") == "exl3":
                 import checkpoint_museglimmer_exl3 as EX
                 EX.build(a, Job, fingerprint, die)
