@@ -121,6 +121,9 @@ def parse_args(description):
     ap.add_argument("--drafter-hc-mean", action="store_true", help="with --drafter and --into: it was trained on the mean of the hyper-connection streams")
     ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
                     "vision tower the 8-bit pack carries, byte for byte")
+    ap.add_argument("--embedding-from", metavar="DIR", help="with an EXL3 Muse Glimmer --checkpoint: the NVFP4 release "
+                    "whose token embedding the pack carries as NVFP4_PLANES, byte for byte, instead of the EXL3 "
+                    "checkpoint's BF16 embedding")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -141,6 +144,10 @@ def parse_args(description):
         ap.error(f"missing input: {a.vision_from}")
     if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
         ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
+    if a.embedding_from and not Path(a.embedding_from).is_dir():
+        ap.error(f"missing input: {a.embedding_from}")
+    if a.embedding_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
+        ap.error("--embedding-from DIR goes with an EXL3 Muse Glimmer --checkpoint")
     if a.drafter_hc_mean and not (a.drafter and a.into):
         ap.error("--drafter-hc-mean goes with --drafter DIR --into a qwen4exp pack")
     if a.max_part_gb <= 0:

@@ -25,7 +25,7 @@ import checkpoint_museglimmer_vision as V  # noqa: E402
 import convert_job  # noqa: E402
 import exl3_checkpoint as E  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from model_file import SECTION_ALIGN, ModelFile, Stream  # noqa: E402
 
 
 def _same_bytes(path, off, want: bytes, what: str, problems: list[str]) -> None:
@@ -37,7 +37,8 @@ def _same_bytes(path, off, want: bytes, what: str, problems: list[str]) -> None:
         print("  FAIL", what, flush=True)
 
 
-def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: str | None = None) -> bool:
+def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: str | None = None,
+           embedding_from: str | None = None) -> bool:
     t0 = time.time()
     problems: list[str] = []
 
@@ -88,9 +89,17 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
         vck = M.Checkpoint(vision_from)
         if meta["vision"]["config_sha256"] != hashlib.sha256((vck.dir / "config.json").read_bytes()).hexdigest():
             bad("--vision-from config.json: differs from the one the pack was built from")
+    eck = None
+    if ("embedding" in meta) != bool(embedding_from):
+        bad("the pack's embedding is the NVFP4 release's: give --embedding-from DIR" if embedding_from is None
+            else "the pack records no --embedding-from release")
+    elif embedding_from:
+        eck = M.Checkpoint(embedding_from)
+        if meta["embedding"]["config_sha256"] != hashlib.sha256((eck.dir / "config.json").read_bytes()).hexdigest():
+            bad("--embedding-from config.json: differs from the one the pack was built from")
 
     blobs = EX.plan_blobs(ck, g)
-    plan = EX.gguf_plan(ck, g, dck, vck)
+    plan = EX.gguf_plan(ck, g, dck, vck, eck)
     want = {n: t for n, t in meta["tensors"].items() if t.get("section") == "gguf"}
     if list(want) != [it[0] for it in plan.items]:
         bad("the gguf tensor table's names or order differ from the checkpoint's plan")
@@ -102,7 +111,8 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
             bad(f"{name}: tensor table differs from the plan")
             continue
         data = plan.tensor_bytes(it)
-        _same_bytes(gpath, goff + t["offset"], data if isinstance(data, bytes) else b"".join(data), name, problems)
+        _same_bytes(gpath, goff + t["offset"],
+                    data if isinstance(data, bytes) else b"".join(data.chunks), name, problems)
 
     xpath, xoff, _ = m.at("exl3")
     layout = m.read("exl3.layout").decode()
@@ -139,5 +149,6 @@ if __name__ == "__main__":
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--drafter")
     ap.add_argument("--vision-from")
+    ap.add_argument("--embedding-from")
     a = ap.parse_args()
-    sys.exit(0 if verify(a.pack, a.checkpoint, a.drafter, a.vision_from) else 1)
+    sys.exit(0 if verify(a.pack, a.checkpoint, a.drafter, a.vision_from, a.embedding_from) else 1)

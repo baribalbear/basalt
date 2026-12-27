@@ -170,5 +170,50 @@ class MuseGlimmerExl3ConvertTest(unittest.TestCase):
             self.assertFalse((d / "y.basalt").exists())
 
 
+class MuseGlimmerExl3EmbeddingFromTest(unittest.TestCase):
+    """--embedding-from: the pack's token_embd is the NVFP4 release's, NVFP4_PLANES, byte for byte; the head and
+    projections stay EXL3."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = pathlib.Path(cls.tmp.name)
+        (cls.d / "exl3").mkdir()
+        exl3_checkpoint(cls.d / "exl3")
+        (cls.d / "nvfp4").mkdir()
+        cls.rel = T.Release(cls.d / "nvfp4")
+        cls.pack = cls.d / "exl3-embd.basalt"
+        r = convert(cls.d / "exl3", cls.pack, "--embedding-from", cls.d / "nvfp4")
+        if r.returncode:
+            raise AssertionError(r.stdout + r.stderr)
+        cls.m = ModelFile(str(cls.pack))
+        cls.meta = json.loads(cls.m.read("meta"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_verify_passes(self):
+        self.assertTrue(VEX.verify(str(self.pack), str(self.d / "exl3"), embedding_from=str(self.d / "nvfp4")))
+
+    def test_embedding_is_the_nvfp4_releases(self):
+        t = self.meta["tensors"]["token_embd.weight"]
+        self.assertEqual((t["type"], t["shape"], t["bytes"], t["how"]),
+                         ("NVFP4_PLANES", [H, M.pad128(V)], M.Plan.type_bytes("NVFP4_PLANES", [H, M.pad128(V)]),
+                          "nvfp4_as_stored"))
+        self.assertEqual(self.meta["tensors"]["token_embd.scale"]["type"], "F32")
+        self.assertEqual(self.meta["embedding"]["dir"], "nvfp4")
+        gpath, goff, _ = self.m.at("gguf")
+        with open(gpath, "rb") as f:
+            f.seek(goff + t["offset"])
+            got = f.read(t["bytes"])
+        src = self.rel.tens[TEXT + "embed_tokens.weight"][2]
+        self.assertEqual(got[:len(src)], src)   # the codes, byte for byte; the pad rows and scales follow
+        with open(gpath, "rb") as f:
+            f.seek(goff + self.meta["tensors"]["token_embd.scale"]["offset"])
+            self.assertEqual(f.read(4), self.rel.tens[TEXT + "embed_tokens.weight_scale_2"][2])
+        self.assertEqual(self.meta["tensors"]["output.weight"]["type"], "EXL3_MUL1")   # the head stays EXL3
+
+
 if __name__ == "__main__":
     unittest.main()

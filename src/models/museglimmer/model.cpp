@@ -477,23 +477,28 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     };
     const auto load_embd = [&] { return load_vocab("token_embd", reads, file, embd_, placement.map_embd_host); };
     if (pack_.has_exl3) {
-        // the embedding is BF16 as stored, padded with zero rows; the head is an EXL3 blob
+        // the head is an EXL3 blob; the embedding is BF16 as stored, or NVFP4_PLANES when the pack spliced in the
+        // NVFP4 release's embedding (--embedding-from)
         const TensorRef* et = pack_.find("token_embd.weight");
-        if (!et || et->type != kTypeBF16 || et->bytes != (uint64_t) Vr * (uint64_t) E * 2) {
-            err = "token_embd.weight is not BF16 [" + std::to_string(Vr) + "][" + std::to_string(E) + "]";
-            return fail(err);
+        if (et && et->type == kTypeNvfp4Planes) {
+            if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
+        } else {
+            if (!et || et->type != kTypeBF16 || et->bytes != (uint64_t) Vr * (uint64_t) E * 2) {
+                err = "token_embd.weight is not BF16 [" + std::to_string(Vr) + "][" + std::to_string(E) + "]";
+                return fail(err);
+            }
+            void* p = device_buf(et->bytes);
+            if (!p) return fail("out of device memory loading token_embd");
+            core::LoadItem it;
+            it.file = file;
+            it.off = et->offset;
+            it.bytes = et->bytes;
+            it.dev = p;
+            it.device = load_dev_;
+            reads.add(it);
+            embd_bf16_ = static_cast<uint16_t*>(p);
+            weight_bytes_ += et->bytes;
         }
-        void* p = device_buf(et->bytes);
-        if (!p) return fail("out of device memory loading token_embd");
-        core::LoadItem it;
-        it.file = file;
-        it.off = et->offset;
-        it.bytes = et->bytes;
-        it.dev = p;
-        it.device = load_dev_;
-        reads.add(it);
-        embd_bf16_ = static_cast<uint16_t*>(p);
-        weight_bytes_ += et->bytes;
         if (!exl3_mat("output", Vr, E, reads, file, head_exl3_, err)) return fail(err);
     } else {
         if (!defer_embd && !load_embd()) return fail(err);

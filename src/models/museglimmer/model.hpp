@@ -444,7 +444,10 @@ private:
 /// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
-    if (m.pack().has_exl3) embed_rows_bf16(m.embd_bf16(), tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (m.embd_bf16()) {
+        embed_rows_bf16(m.embd_bf16(), tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+        return;
+    }
     const Mat& em = m.embedding();
     if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
