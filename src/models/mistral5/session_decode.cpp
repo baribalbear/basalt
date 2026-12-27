@@ -176,6 +176,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         }
     } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
+    } else if (m_.experts()->failed(err)) {   // the window ran on, past an expert it did not get
+        return {model::Status::Error, err};
     }
     stale_ = false;
     cells_valid_ = r.pos + r.n_tokens;
@@ -297,7 +299,13 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
             if (!sync_experts(sync_err)) err += " (" + sync_err + ")";
             return {model::Status::Error, "mistral5: " + err};
         }
-        if (!m_.vram_loan()) t->grow();
+        if (!m_.vram_loan() && !t->grow(/*live_fit=*/true)) {
+            t->set_free_floor(before);
+            std::string grow_err = "failed to restore the VRAM expert tier copies";
+            std::string sync_err;
+            if (!sync_experts(sync_err)) grow_err += " (" + sync_err + ")";
+            return {model::Status::Error, "mistral5: " + grow_err};
+        }
     }
     if (!sync_experts(err)) return {model::Status::Error, "mistral5: " + err};
     expert_slots = t->gpu_slots();
@@ -331,7 +339,8 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         t->lend_all();
     } else {
         if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
-        if (!m_.vram_loan()) t->grow();
+        if (!m_.vram_loan() && !t->grow(/*live_fit=*/true))
+            return {model::Status::Error, "mistral5: failed to restore the VRAM expert tier copies"};
     }
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
