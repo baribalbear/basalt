@@ -119,6 +119,13 @@ token embedding, output head, norms, vision tower, drafter norms, convolution ba
   weighted avg `3.59 bpw`), `3.00bpw-Attn3.50` (`3.25–3.75` / `2.50–3.625`, avg `3.09 bpw`), `2.50bpw-Attn3.00`
   (`2.75–3.25` / `2.00–3.125`, avg `2.59 bpw`), and `2.00bpw-Attn2.50` (`2.25–2.75` / `1.625–2.625`, avg `2.09 bpw`).
 
+## EXL3 packs
+
+From an ExLlamaV3 checkpoint (`quant_method: exl3`): the text projections as native mul1 trellis blobs in an
+`exl3` section, nothing requantized, the embedding and norms BF16, the tower and drafter from the NVFP4
+release when given. The converter and verifier are in; the decode kernel is not yet built, so the pack
+validates but does not run. See [EXL3 packs](museglimmer-exl3.md).
+
 ## 8-bit packs
 
 A pack built from a BF16 checkpoint holds the text model as MXFP8 (type 46: per 128 values four UE8M0 scale bytes, then
