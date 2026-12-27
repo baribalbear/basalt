@@ -1,7 +1,7 @@
 // src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
-// the release stores them and any STQ_PAIR1 projections in one slab, the convolutions' kernel projections and
-// selector hidden projection BF16 or STQ_PAIR1, the selector codebooks BF16 as stored, and the norms' and base kernels'
-// BF16 values as fp32 (exact).
+// the release stores them and any STQ_PAIR1 projections in one slab (or EXL3 mul1 blobs in the exl3 section), the
+// convolutions' kernel projections and selector hidden projection BF16 or STQ_PAIR1, the selector codebooks BF16 as
+// stored, and the norms' and base kernels' BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -171,8 +171,14 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         }
         return bf16_as_stored(name, rows, cols, reads, file, err);
     };
+    // an EXL3 drafter's projections are mul1 blobs in the exl3 section; the NVFP4 drafter's are planes
+    const TensorRef* fc0 = pack_.find("dflash.fc.0.weight");
+    int k2 = 0;
+    w->exl3 = fc0 && exl3_type(fc0->type, k2);
     for (int j = 0; j < kTaps; ++j)
-        if (!load_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j])) return false;
+        if (w->exl3 ? !exl3_mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc_exl3[j], err)
+                    : !load_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j]))
+            return false;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
         !bf16_or_stq("dflash.selector.hidden.weight", d.rank, E, reads, file, slab_base, has_slab ? &slab : nullptr,
                      w->sel_h, w->stq_sel_h, err) ||
@@ -184,11 +190,18 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w->layers[(size_t) l];
         const std::string b = "dflash.blk." + std::to_string(l) + ".";
-        if (!load_proj(b + "attn_q", qd, E, L.q, L.stq_q) || !load_proj(b + "attn_k", kd, E, L.k, L.stq_k) ||
-            !load_proj(b + "attn_v", kd, E, L.v, L.stq_v) || !load_proj(b + "attn_output", E, qd, L.o, L.stq_o) ||
-            !load_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
-            !load_proj(b + "ffn_up", d.n_ff, E, L.up, L.stq_up) ||
-            !load_proj(b + "ffn_down", E, d.n_ff, L.down, L.stq_down))
+        if (w->exl3 ? (!exl3_mat(b + "attn_q", qd, E, reads, file, L.exl3_q, err) ||
+                       !exl3_mat(b + "attn_k", kd, E, reads, file, L.exl3_k, err) ||
+                       !exl3_mat(b + "attn_v", kd, E, reads, file, L.exl3_v, err) ||
+                       !exl3_mat(b + "attn_output", E, qd, reads, file, L.exl3_o, err) ||
+                       !exl3_mat(b + "ffn_gate", d.n_ff, E, reads, file, L.exl3_gate, err) ||
+                       !exl3_mat(b + "ffn_up", d.n_ff, E, reads, file, L.exl3_up, err) ||
+                       !exl3_mat(b + "ffn_down", E, d.n_ff, reads, file, L.exl3_down, err))
+                    : (!load_proj(b + "attn_q", qd, E, L.q, L.stq_q) || !load_proj(b + "attn_k", kd, E, L.k, L.stq_k) ||
+                       !load_proj(b + "attn_v", kd, E, L.v, L.stq_v) || !load_proj(b + "attn_output", E, qd, L.o, L.stq_o) ||
+                       !load_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
+                       !load_proj(b + "ffn_up", d.n_ff, E, L.up, L.stq_up) ||
+                       !load_proj(b + "ffn_down", E, d.n_ff, L.down, L.stq_down)))
             return false;
         if ((L.stq_gate.blob != nullptr) != (L.stq_up.blob != nullptr)) {
             err = b + "ffn: mixed STQ_PAIR1 and NVFP4 between gate and up is not supported";

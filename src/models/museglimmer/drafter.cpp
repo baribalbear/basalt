@@ -18,7 +18,10 @@ namespace {
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
               const wg::Workspace& ws, const StqDecodeScratch* stq, cudaStream_t s) {
     float* out = j == 0 ? dacc : tmp;
-    if (w.stq_fc[j].blob) {
+    if (w.exl3) {
+        wg::pack(x, E, E, rows, act, s);
+        exl3_dense_gemm(exl3_of(w.fc_exl3[j]), act, true, out, E, rows, s);
+    } else if (w.stq_fc[j].blob) {
         stq_dense_gemm(dense_of(w.stq_fc[j]), x, false, out, E, rows, *stq, s);
     } else {
         wg::pack(x, E, E, rows, act, s);

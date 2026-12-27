@@ -34,6 +34,7 @@ namespace basalt::models::museglimmer {
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
     StqMat stq_q, stq_k, stq_v, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when STQ_PAIR1
+    Exl3Mat exl3_q, exl3_k, exl3_v, exl3_o, exl3_gate, exl3_up, exl3_down;  ///< EXL3 mul1 blobs, when the drafter is EXL3
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     StqMat stq_conv_a, stq_conv_f;                       ///< non-null blob when STQ_PAIR1
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
@@ -42,8 +43,10 @@ struct DraftLayer {
 
 struct DraftWeights {
     DraftGeometry g;
-    Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
+    bool exl3 = false;                                    ///< the projections are EXL3 mul1 blobs (fc_exl3, layers' exl3_*)
+    Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E] (NVFP4)
     StqMat stq_fc[kTaps];                                 ///< non-null blob when STQ_PAIR1
+    Exl3Mat fc_exl3[kTaps];                               ///< tap j's block of the feature projection [E][E] (EXL3)
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     StqMat stq_sel_h;                                     ///< non-null blob when STQ_PAIR1
@@ -71,6 +74,7 @@ struct DraftScratch {
     // a block (kRows rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
+    float* dgu = nullptr;                   ///< [B][2 ff] an EXL3 drafter's gate and up products, then SwiGLU
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
@@ -174,6 +178,7 @@ struct DraftOps {
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
     const StqDecodeScratch* stq = nullptr;   // dense STQ decode scratch (when the drafter holds STQ_PAIR1 tensors)
     const void* mlp_in = nullptr;            // deferred BF16 input for fused stq_dense_mlp (swiglu -> prod(Down))
+    float* gu = nullptr;                     // an EXL3 drafter's gate and up products [R][ff] x 2, then SwiGLU into hbuf
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -197,6 +202,20 @@ struct DraftOps {
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (w.exl3) {
+            if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
+                const int64_t dyn = ld_dyn();
+                kernels::wgemm::Call c;
+                c.fmt = kernels::wgemm::Format::Bf16;
+                c.K = g.n_embd;
+                c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
+                run(c, a, R);
+                return;
+            }
+            const Exl3Mat& m = k == spec::dflash2::Kind::O ? L.exl3_o : L.exl3_down;
+            exl3_dense_gemm(exl3_of(m), a, true, y, m.rows, R, s);
+            return;
+        }
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const StqMat& sm = k == spec::dflash2::Kind::ConvA ? L.stq_conv_a : L.stq_conv_f;
             const int64_t dyn = ld_dyn();
@@ -232,6 +251,12 @@ struct DraftOps {
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (w.exl3) {
+            exl3_dense_gemm(exl3_of(L.exl3_q), a, true, q, L.exl3_q.rows, R, s);
+            exl3_dense_gemm(exl3_of(L.exl3_k), a, true, k, L.exl3_k.rows, R, s);
+            exl3_dense_gemm(exl3_of(L.exl3_v), a, true, v, L.exl3_v.rows, R, s);
+            return;
+        }
         if (L.stq_q.blob || L.stq_k.blob || L.stq_v.blob) {
             kernels::wgemm::Call c;
             c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -258,6 +283,13 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (w.exl3) {
+            const int64_t ff = w.g.n_ff;
+            exl3_dense_gemm(exl3_of(L.exl3_gate), a, true, gu, ff, R, s);
+            exl3_dense_gemm(exl3_of(L.exl3_up), a, true, gu + (size_t) R * ff, ff, R, s);
+            exl3_swiglu(gu, gu + (size_t) R * ff, static_cast<uint16_t*>(hbuf), R, ff, s);
+            return;
+        }
         if (L.stq_gate.blob && L.stq_up.blob) {
             if (L.stq_down.blob) {
                 mlp_in = a;   // defer to prod(Kind::Down) so stq_dense_mlp fuses SwiGLU with down's input Hadamard in FP32
@@ -279,6 +311,11 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (w.exl3) {
+            exl3_dense_gemm(exl3_of(L.exl3_k), a, true, k, L.exl3_k.rows, n, s);
+            exl3_dense_gemm(exl3_of(L.exl3_v), a, true, v, L.exl3_v.rows, n, s);
+            return;
+        }
         if (L.stq_k.blob || L.stq_v.blob) {
             kernels::wgemm::Call c;
             c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -362,6 +399,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, 
     if (!B) return;   // side prefill only commits context rows
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
+    s.dgu = f(B * 2 * d.n_ff);
     s.att_cells = draft_ring_cells(d);
     s.battn = battn ? battn : f(draft_attn_floats(d, B));
     s.act = a((size_t) B * std::max(E, qd) * 2);

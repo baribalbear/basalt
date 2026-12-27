@@ -2,7 +2,8 @@
 EXL3 mul1 trellis blobs in a new `exl3` section, the token embedding and the norms as stored, the output head
 as a trellis blob, and -- with --vision-from and --drafter -- the NVFP4 release's vision tower and DFlash 2
 drafter byte for byte (checkpoint_museglimmer.py's MXFP8 path takes the tower the same way; the EXL3 tower is
-not read, the engine's vision encoder runs the NVFP4 release's tower).
+not read, the engine's vision encoder runs the NVFP4 release's tower). An EXL3 --drafter instead puts its
+projections in the exl3 section as mul1 blobs (checkpoint_museglimmer_drafter_exl3.py).
 
 Nothing is requantized. Every projection's trellis, suh and svh bytes are copied as stored, in checkpoint tile
 order, and the engine decodes them on the fly (the format is in exl3.py; the decode kernel is the follow-up
@@ -32,6 +33,7 @@ import numpy as np
 
 import checkpoint_museglimmer as M
 import checkpoint_museglimmer_drafter as D
+import checkpoint_museglimmer_drafter_exl3 as DEX
 import checkpoint_museglimmer_vision as V
 import exl3 as X
 import exl3_checkpoint as E
@@ -130,10 +132,14 @@ class Blob:
     def nbytes(self) -> int:
         return blob_bytes(self.K, self.rows, self.k2)
 
+    def parts(self, ck: M.Checkpoint) -> list[tuple]:
+        """The (path, offset, bytes) ranges in blob order: trellis, then suh, then svh, as stored."""
+        return [(ck.t[self.stem + "." + part][0], ck.t[self.stem + "." + part][1], ck.t[self.stem + "." + part][4])
+                for part in ("trellis", "suh", "svh")]
+
     def chunks(self, ck: M.Checkpoint):
         """The blob's bytes: trellis as stored, then suh, then svh."""
-        for part in ("trellis", "suh", "svh"):
-            p, off, _, _, n = ck.t[self.stem + "." + part]
+        for p, off, n in self.parts(ck):
             for r0 in range(0, n, CODE_CHUNK):
                 yield np.fromfile(p, dtype=np.uint8, count=min(CODE_CHUNK, n - r0), offset=off + r0).tobytes()
 
@@ -184,7 +190,14 @@ def gguf_plan(ck: M.Checkpoint, g: M.Geometry, dck: M.Checkpoint | None, vck: M.
         plan.norm(b + "post_ffw_norm.weight", L + "post_feedforward_layernorm.weight")
     plan.dg = None
     if dck is not None:
-        D.add(plan, dck)
+        if DEX.is_exl3(dck):
+            DEX.add(plan, dck)   # its projections go in the exl3 section (plan_blobs), its plain tensors here
+        elif (dck.config.get("quantization_config") or {}).get("quant_method") == "modelopt":
+            D.add(plan, dck)
+        else:
+            raise S.ConvertError(f"{dck.dir.name}: a drafter of quant_method "
+                                 f"{(dck.config.get('quantization_config') or {}).get('quant_method')!r}; "
+                                 "only the NVFP4 and EXL3 releases are converted")
     plan.vck = _tower(ck, g, vck)
     if plan.vck is not None:
         V.add(plan, plan.vck)
@@ -249,7 +262,7 @@ def meta_json(a, ck: M.Checkpoint, kv: dict, tens: dict, name: str, fingerprint,
                  "tile_order": "checkpoint", "hadamard": 128, "section": "exl3"},
     }
     if dck is not None:
-        meta["drafter"] = D.record(dck, fingerprint)
+        meta["drafter"] = DEX.record(dck, fingerprint) if DEX.is_exl3(dck) else D.record(dck, fingerprint)
     if vck is not None:
         meta["vision"] = V.record(vck, fingerprint)
     if eck is not None:
@@ -283,6 +296,8 @@ def build(a, Job, fingerprint, die) -> None:
         eck = M.Checkpoint(a.embedding_from) if getattr(a, "embedding_from", None) else None
         blobs = plan_blobs(ck, g)
         plan = gguf_plan(ck, g, dck, vck, eck)
+        drafter_blobs = DEX.plan_blobs(dck, plan.dg) if dck is not None and DEX.is_exl3(dck) else []
+        blobs += drafter_blobs
         name = a.name or "Muse Glimmer 1.5 30B EXL3"
         kv = model_kv(ck, g, name, plan.dg, plan.vck)
     except S.ConvertError as e:
@@ -306,7 +321,8 @@ def build(a, Job, fingerprint, die) -> None:
                                "bytes": M.Plan.type_bytes(type_name, ne), "offset": off, "how": how,
                                "section": "gguf"}
             t = time.time()
-            xoffs = w.add_parts("exl3", [Stream(b.nbytes, b.chunks(ck)) for b in blobs], TENSOR_ALIGN)
+            xoffs = w.add_parts("exl3", [Stream(b.nbytes, b.chunks(dck if b in drafter_blobs else ck)) for b in blobs],
+                                TENSOR_ALIGN)
             job._report("exl3", w.entries[-1][2], time.time() - t)
             for b, off in zip(blobs, xoffs):
                 tens[b.pack_name + ".weight"] = {"type": "EXL3_MUL1", "type_id": b.type_id,
