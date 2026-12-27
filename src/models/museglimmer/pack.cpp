@@ -258,6 +258,43 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             else
                 has_stq_w16 = true;
         }
+        int k2 = 0;
+        if (exl3_type(r.type, k2)) {
+            if (section != "exl3") {
+                err = path + ": EXL3 mul1 tensor " + name + " must live in section exl3, got " + section;
+                return false;
+            }
+            if (r.shape.size() != 2) {
+                err = path + ": EXL3 mul1 tensor " + name + " needs a 2-D shape [K, rows]";
+                return false;
+            }
+            const int64_t K = (int64_t) r.shape[0], rows = (int64_t) r.shape[1];
+            if (K <= 0 || rows <= 0 || K % 128 != 0 || rows % 128 != 0) {
+                err = path + ": EXL3 mul1 tensor " + name + " geometry " + std::to_string(rows) + "x" + std::to_string(K) +
+                      " is not divisible by 128";
+                return false;
+            }
+            const uint64_t want = exl3_blob_bytes(rows, K, k2);
+            if (r.bytes != want) {
+                err = path + ": EXL3 mul1 tensor " + name + " has " + std::to_string(r.bytes) + " bytes, expected " +
+                      std::to_string(want) + " for k2=" + std::to_string(k2);
+                return false;
+            }
+            if (const Json* k = t.get("k2"); k && k->is_number() && (int) k->num() != k2) {
+                err = path + ": EXL3 mul1 tensor " + name + " k2 " + std::to_string((int) k->num()) +
+                      " does not match type_id k2 " + std::to_string(k2);
+                return false;
+            }
+            if (const Json* off = t.get("offset"); !off || off->u64() % 256 != 0) {
+                err = path + ": EXL3 mul1 tensor " + name + " offset is not 256-byte aligned";
+                return false;
+            } else if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+                err = path + ": EXL3 mul1 tensor " + name + " extends past section exl3";
+                return false;
+            }
+            r.k2 = k2;
+            p.has_exl3 = true;
+        }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
@@ -346,6 +383,37 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         if (!l_hadamard.empty() && l_hadamard != "128") {
             err = path + ": stq.layout header hadamard is not 128";
+            return false;
+        }
+    }
+    if (p.has_exl3) {
+        const Json* em = meta.get("exl3");
+        if (!em || !em->is_object()) {
+            err = path + ": EXL3 pack has no meta.exl3";
+            return false;
+        }
+        auto eq = [&](const char* k, const char* want) {
+            const Json* j = em->get(k);
+            return j && j->is_string() && j->s == want;
+        };
+        if (!eq("format", "exl3 mul1 v1") || !eq("codebook", "mul1") || !eq("tile_order", "checkpoint")) {
+            err = path + ": meta.exl3 does not name exl3 mul1 v1 / mul1 / checkpoint";
+            return false;
+        }
+        if (const Json* h = em->get("hadamard"); !h || !h->is_number() || (int) h->num() != 128) {
+            err = path + ": meta.exl3.hadamard must be 128";
+            return false;
+        }
+        if (!p.file.find("exl3.layout")) {
+            err = path + ": EXL3 pack has no exl3.layout section";
+            return false;
+        }
+        std::vector<uint8_t> layout;
+        if (!p.file.read("exl3.layout", layout, err)) return false;
+        const std::string text((const char*) layout.data(), layout.size());
+        if (text.rfind("# exl3 mul1 v1", 0) != 0 || text.find("codebook=mul1") == std::string::npos ||
+            text.find("tile_order=checkpoint") == std::string::npos) {
+            err = path + ": exl3.layout does not carry the exl3 mul1 v1 header";
             return false;
         }
     }

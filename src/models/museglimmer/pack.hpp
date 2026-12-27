@@ -58,6 +58,7 @@ struct TensorRef {
     uint64_t bytes = 0;
     std::string section = "gguf";    ///< the pack section holding the tensor
     int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
+    int k2 = 0;                      ///< EXL3 mul1 rate (2 x bits per weight, 2..16), 0 for other types
 };
 
 /// A dense STQ-Trellis (PAIR1) matrix as the loader sees it: one blob in the `stq` section,
@@ -73,6 +74,18 @@ struct StqMat {
     const uint16_t* svh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
 };
 
+/// A dense EXL3 mul1 matrix as the loader sees it: one blob in the `exl3` section, trellis uint16
+/// [K/16][rows/16][words] in checkpoint tile order, then suh[K] and svh[rows] fp16 (checkpoint_museglimmer_exl3.py).
+struct Exl3Mat {
+    const uint8_t* blob = nullptr;
+    int64_t rows = 0, K = 0;
+    int k2 = 0;                      ///< 2 x bits per weight (2..16)
+    uint64_t bytes = 0;
+    const uint16_t* trellis() const { return (const uint16_t*) blob; }
+    const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * (uint64_t) K * (uint64_t) k2 / 16); }
+    const uint16_t* svh() const { return suh() + (uint64_t) K; }
+};
+
 struct Pack {
     core::ModelFile file;
     Geometry geo;
@@ -81,6 +94,7 @@ struct Pack {
     bool has_stq_trunk = false;      ///< at least one STQ_PAIR1 tensor outside `dflash.*`
     bool has_stq_drafter = false;    ///< at least one STQ_PAIR1 tensor under `dflash.*`
     bool drafter_blas = true;        ///< whether any drafter prompt context projection (fc, k, v) needs NVFP4/cuBLAS
+    bool has_exl3 = false;           ///< at least one EXL3 mul1 tensor in the `exl3` section
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
 
     /// Whether the text trunk holds STQ_PAIR1 tensors (also true when a synthetic pack sets `has_stq` directly).
@@ -115,6 +129,17 @@ inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4Planes = 45, kTypeMxfp8 = 46;
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+
+/// Whether `type_id` is a dense EXL3 mul1 type (228 + k2, k2 = 2 x bits per weight, 2..16), and its k2.
+inline bool exl3_type(int type_id, int& k2) {
+    if (type_id < 230 || type_id > 244) return false;
+    k2 = type_id - 228;
+    return true;
+}
+/// Bytes of an EXL3 mul1 blob: trellis words (8 x k2 uint16 per 16 x 16 tile) plus suh[K] and svh[rows] fp16.
+inline uint64_t exl3_blob_bytes(int64_t rows, int64_t K, int k2) {
+    return (uint64_t) rows * (uint64_t) K * (uint64_t) k2 / 16 + 2 * ((uint64_t) K + (uint64_t) rows);
+}
 
 /// The text model's weight format from the tensor table (`p.geo` and `p.tensors` read): `p.mx8` when the embedding is
 /// MXFP8. An 8-bit pack must then hold every text matrix as MXFP8 of the geometry's shape (the gate and up projections

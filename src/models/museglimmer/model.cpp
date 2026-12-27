@@ -372,6 +372,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (pack_.has_exl3)
+        return {model::Status::Error, "museglimmer: EXL3 mul1 packs load and validate, but the EXL3 decode kernel "
+                                      "is not yet built; convert to the NVFP4 or MXFP8 pack instead"};
     adapter::Cost adapter_cost;
     if (!req.adapters.empty()) {   // read before any weight moves
         if (const char* off = no_adapters(pack_, req); off != nullptr) return {model::Status::Error, core::refuse_settings(off)};

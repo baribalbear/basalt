@@ -738,6 +738,12 @@ def main():
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
                 ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")
+            import json as _json
+            _q = _json.loads((Path(a.checkpoint) / "config.json").read_text(encoding="utf-8")).get("quantization_config") or {}
+            if _q.get("quant_method") == "exl3":
+                import checkpoint_museglimmer_exl3 as EX
+                EX.build(a, Job, fingerprint, die)
+                return
             import checkpoint_museglimmer as MG
             MG.build(a, Job, fingerprint, die)
             return
