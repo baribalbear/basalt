@@ -1,6 +1,7 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
+  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
+  src/models/museglimmer/kernels/exl3_dense.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC stq_dense_kernels ${_gpu_runtime_target})
@@ -116,4 +117,9 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_stq_drafter_parity PRIVATE museglimmer_kernels kernels kernels_cpu window_gemm ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_stq_drafter_parity COMMAND museglimmer_stq_drafter_parity)
   set_tests_properties(museglimmer_stq_drafter_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # EXL3 mul1 decode GEMM against the exl3.py reference (GPU, synthetic)
+  add_executable(museglimmer_exl3_dense_parity tests/models/museglimmer/exl3_dense_parity.cu)
+  target_link_libraries(museglimmer_exl3_dense_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_exl3_dense_parity COMMAND museglimmer_exl3_dense_parity)
+  set_tests_properties(museglimmer_exl3_dense_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
