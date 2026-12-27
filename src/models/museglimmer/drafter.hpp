@@ -32,6 +32,7 @@ namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
+    Exl3Mat exl3_q, exl3_k, exl3_v, exl3_o, exl3_gate, exl3_up, exl3_down;  ///< EXL3 mul1 blobs, when the drafter is EXL3
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
@@ -39,7 +40,9 @@ struct DraftLayer {
 
 struct DraftWeights {
     DraftGeometry g;
-    Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
+    bool exl3 = false;                                    ///< the projections are EXL3 mul1 blobs (fc_exl3, layers' exl3_*)
+    Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E] (NVFP4)
+    Exl3Mat fc_exl3[kTaps];                               ///< tap j's block of the feature projection [E][E] (EXL3)
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
@@ -64,6 +67,7 @@ struct DraftScratch {
     // a block (kRows rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
+    float* dgu = nullptr;                   ///< [B][2 ff] an EXL3 drafter's gate and up products, then SwiGLU
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
@@ -127,6 +131,7 @@ struct DraftOps {
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    float* gu = nullptr;        // an EXL3 drafter's gate and up products [R][ff] x 2, then SwiGLU into hbuf
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -150,6 +155,20 @@ struct DraftOps {
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (w.exl3) {
+            if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
+                const int64_t dyn = ld_dyn();
+                kernels::wgemm::Call c;
+                c.fmt = kernels::wgemm::Format::Bf16;
+                c.K = g.n_embd;
+                c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
+                run(c, a, R);
+                return;
+            }
+            const Exl3Mat& m = k == spec::dflash2::Kind::O ? L.exl3_o : L.exl3_down;
+            exl3_dense_gemm(exl3_of(m), a, true, y, m.rows, R, s);
+            return;
+        }
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
@@ -166,6 +185,12 @@ struct DraftOps {
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (w.exl3) {
+            exl3_dense_gemm(exl3_of(L.exl3_q), a, true, q, L.exl3_q.rows, R, s);
+            exl3_dense_gemm(exl3_of(L.exl3_k), a, true, k, L.exl3_k.rows, R, s);
+            exl3_dense_gemm(exl3_of(L.exl3_v), a, true, v, L.exl3_v.rows, R, s);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -177,6 +202,13 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (w.exl3) {
+            const int64_t ff = w.g.n_ff;
+            exl3_dense_gemm(exl3_of(L.exl3_gate), a, true, gu, ff, R, s);
+            exl3_dense_gemm(exl3_of(L.exl3_up), a, true, gu + (size_t) R * ff, ff, R, s);
+            exl3_swiglu(gu, gu + (size_t) R * ff, static_cast<uint16_t*>(hbuf), R, ff, s);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -189,6 +221,11 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (w.exl3) {
+            exl3_dense_gemm(exl3_of(L.exl3_k), a, true, k, L.exl3_k.rows, n, s);
+            exl3_dense_gemm(exl3_of(L.exl3_v), a, true, v, L.exl3_v.rows, n, s);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -226,6 +263,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.cpos = i(R * 3);
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
+    s.dgu = f(B * 2 * d.n_ff);
     s.att_cells = draft_ring_cells(d);
     s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
     s.act = a((size_t) B * std::max(E, qd) * 2);

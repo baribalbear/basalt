@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint_museglimmer as M  # noqa: E402
 import checkpoint_museglimmer_exl3 as EX  # noqa: E402
 import checkpoint_museglimmer_drafter as D  # noqa: E402
+import checkpoint_museglimmer_drafter_exl3 as DEX  # noqa: E402
 import checkpoint_museglimmer_vision as V  # noqa: E402
 import convert_job  # noqa: E402
 import exl3_checkpoint as E  # noqa: E402
@@ -100,6 +101,8 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
 
     blobs = EX.plan_blobs(ck, g)
     plan = EX.gguf_plan(ck, g, dck, vck, eck)
+    drafter_blobs = DEX.plan_blobs(dck, plan.dg) if dck is not None and DEX.is_exl3(dck) else []
+    blobs += drafter_blobs
     want = {n: t for n, t in meta["tensors"].items() if t.get("section") == "gguf"}
     if list(want) != [it[0] for it in plan.items]:
         bad("the gguf tensor table's names or order differ from the checkpoint's plan")
@@ -131,12 +134,11 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
             bad(f"{b.pack_name}: tensor table differs from the plan")
             continue
         pos = xoff + t["offset"]
-        for part in ("trellis", "suh", "svh"):
-            p, off, _, _, n = ck.t[b.stem + "." + part]
+        for p, off, n in b.parts(dck if b in drafter_blobs else ck):
             with open(p, "rb") as f:
                 f.seek(off)
                 src = f.read(n)
-            _same_bytes(xpath, pos, src, f"{b.pack_name} {part}", problems)
+            _same_bytes(xpath, pos, src, f"{b.pack_name}", problems)
             pos += n
     print(f"verify: {len(problems)} problems in {time.time() - t0:.1f} s")
     return not problems
