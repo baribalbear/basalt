@@ -215,5 +215,134 @@ class MuseGlimmerExl3EmbeddingFromTest(unittest.TestCase):
         self.assertEqual(self.meta["tensors"]["output.weight"]["type"], "EXL3_MUL1")   # the head stays EXL3
 
 
+def exl3_drafter_checkpoint(d: pathlib.Path) -> dict:
+    """A mini EXL3 DFlash 2 drafter: trellis quartets (k2=8), BF16 norms/bases/codebooks, F16 conv and selector
+    projections. Returns the tensor bytes."""
+    rng = np.random.default_rng(11)
+    tens = {}
+
+    def bf16(name, shape):
+        x = rng.standard_normal(shape).astype(np.float32) * 0.1
+        tens[name] = ("BF16", shape, (x.view(np.uint32) >> 16).astype("<u2").tobytes())
+
+    def f16(name, shape):
+        tens[name] = ("F16", shape, (rng.standard_normal(shape) * 0.1).astype("<f2").tobytes())
+
+    def proj(stem, K, rows):
+        tens[stem + ".trellis"] = ("I16", (K // 16, rows // 16, 8 * K2), trellis(K, rows, len(tens)))
+        tens[stem + ".suh"] = ("F16", (K,), np.ones(K, np.float16).astype("<f2").tobytes())
+        tens[stem + ".svh"] = ("F16", (rows,), np.ones(rows, np.float16).astype("<f2").tobytes())
+        tens[stem + ".mul1"] = ("I32", (), struct.pack("<I", 0x3bf6bc1b))   # Honkware's per-matrix scalar, not the marker
+
+    DL, RANK, GROUP = 2, 32, 16
+    dyn = 4 * H // GROUP
+    proj("fc", 2 * H, H)
+    bf16("hidden_norm.weight", (H,))
+    bf16("norm.weight", (H,))
+    f16("candidate_selector.hidden_projection.weight", (RANK, H))
+    bf16("candidate_selector.predecessor_codebook", (V, RANK))
+    bf16("candidate_selector.successor_codebook", (V, RANK))
+    for l in range(DL):
+        P = f"layers.{l}."
+        proj(P + "self_attn.q_proj", H, QD)
+        proj(P + "self_attn.k_proj", H, KD)
+        proj(P + "self_attn.v_proj", H, KD)
+        proj(P + "self_attn.o_proj", QD, H)
+        proj(P + "mlp.gate_proj", H, FF)
+        proj(P + "mlp.up_proj", H, FF)
+        proj(P + "mlp.down_proj", FF, H)
+        bf16(P + "input_layernorm.weight", (H,))
+        bf16(P + "post_attention_layernorm.weight", (H,))
+        bf16(P + "self_attn.q_norm.weight", (HD,))
+        bf16(P + "self_attn.k_norm.weight", (HD,))
+        for c in ("attention_conv", "mlp_conv"):
+            bf16(P + c + ".base_kernel", (2, 2, H))
+            f16(P + c + ".kernel_projection.weight", (dyn, H))
+    T.write_safetensors(d / "model.safetensors", tens)
+    cfg = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": H, "intermediate_size": FF,
+           "num_hidden_layers": DL, "num_attention_heads": NH, "num_key_value_heads": NKV, "head_dim": HD,
+           "rms_norm_eps": 1e-5, "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+           "vocab_size": V, "hidden_act": "silu", "attention_bias": False, "is_causal": False,
+           "num_target_layers": L, "sliding_window": 2048, "use_sliding_window": True,
+           "layer_types": ["sliding_attention"] * DL,
+           "dflash_config": {"block_size": 16, "mask_token_id": 299, "target_layer_ids": [0, 1],
+                             "conv_kernel_size": 2, "conv_group_size": GROUP, "selector_rank": RANK, "selector_top_k": 16},
+           "quantization_config": {"quant_method": "exl3", "version": "1.7.5", "bits": 3.0, "head_bits": 16,
+                                   "calibration": {"rows": 250, "cols": 2048}, "out_scales": "auto", "codebook": "mul1"}}
+    (d / "config.json").write_text(json.dumps(cfg))
+    return tens
+
+
+class MuseGlimmerExl3DrafterTest(unittest.TestCase):
+    """--drafter with an EXL3 assistant: its projections are mul1 blobs in the exl3 section, fc cut by target layer;
+    the plain tensors stay in gguf, the F16 ones as BF16."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = pathlib.Path(cls.tmp.name)
+        (cls.d / "exl3").mkdir()
+        exl3_checkpoint(cls.d / "exl3")
+        (cls.d / "draft").mkdir()
+        cls.dtens = exl3_drafter_checkpoint(cls.d / "draft")
+        cls.pack = cls.d / "exl3-draft.basalt"
+        r = convert(cls.d / "exl3", cls.pack, "--drafter", cls.d / "draft")
+        if r.returncode:
+            raise AssertionError(r.stdout + r.stderr)
+        cls.m = ModelFile(str(cls.pack))
+        cls.meta = json.loads(cls.m.read("meta"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_verify_passes(self):
+        self.assertTrue(VEX.verify(str(self.pack), str(self.d / "exl3"), drafter=str(self.d / "draft")))
+
+    def test_drafter_blobs(self):
+        want = {"dflash.fc.0": (H, H), "dflash.fc.1": (H, H)}
+        for l in range(2):
+            want.update({f"dflash.blk.{l}.attn_q": (H, QD), f"dflash.blk.{l}.attn_k": (H, KD),
+                         f"dflash.blk.{l}.attn_v": (H, KD), f"dflash.blk.{l}.attn_output": (QD, H),
+                         f"dflash.blk.{l}.ffn_gate": (H, FF), f"dflash.blk.{l}.ffn_up": (H, FF),
+                         f"dflash.blk.{l}.ffn_down": (FF, H)})
+        got = {k[:-7]: t for k, t in self.meta["tensors"].items() if k.startswith("dflash.") and t.get("section") == "exl3"}
+        self.assertEqual(set(got), set(want))
+        for name, (K, rows) in want.items():
+            self.assertEqual((got[name]["type_id"], got[name]["shape"], got[name]["bytes"], got[name]["k2"]),
+                             (X3.exl3_type(K2), [K, rows], X3.blob_bytes(K, rows, K2), K2), name)
+
+    def test_fc_slices_are_its_columns(self):
+        import checkpoint_museglimmer_drafter_exl3 as DEX
+        xpath, xoff, _ = self.m.at("exl3")
+        tr = np.frombuffer(self.dtens["fc.trellis"][2], np.uint16).reshape(2 * H // 16, H // 16, 8 * K2)
+        suh = np.frombuffer(self.dtens["fc.suh"][2], "<f2")
+        for j in range(2):
+            t = self.meta["tensors"][f"dflash.fc.{j}.weight"]
+            with open(xpath, "rb") as f:
+                f.seek(xoff + t["offset"])
+                got = f.read(t["bytes"])
+            want = tr[j * H // 16:(j + 1) * H // 16].astype("<u2").tobytes() \
+                + suh[j * H:(j + 1) * H].astype("<f2").tobytes() + self.dtens["fc.svh"][2]
+            self.assertEqual(got, want)
+
+    def test_plain_tensors(self):
+        import checkpoint_museglimmer_drafter_exl3 as DEX
+        gpath, goff, _ = self.m.at("gguf")
+        for name, src in (("dflash.blk.0.attn_conv.base", "layers.0.attention_conv.base_kernel"),
+                          ("dflash.selector.pred", "candidate_selector.predecessor_codebook")):
+            t = self.meta["tensors"][name]
+            with open(gpath, "rb") as f:
+                f.seek(goff + t["offset"])
+                self.assertEqual(f.read(t["bytes"]), self.dtens[src][2], name)
+        t = self.meta["tensors"]["dflash.blk.1.ffn_conv.weight"]
+        self.assertEqual((t["type"], t["how"]), ("BF16", "f16_to_bf16"))
+        with open(gpath, "rb") as f:
+            f.seek(goff + t["offset"])
+            self.assertEqual(f.read(t["bytes"]),
+                             DEX.f16_to_bf16(self.dtens["layers.1.mlp_conv.kernel_projection.weight"][2]))
+        self.assertEqual(self.meta["drafter"]["dir"], "draft")
+
+
 if __name__ == "__main__":
     unittest.main()

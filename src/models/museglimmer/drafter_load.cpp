@@ -1,6 +1,6 @@
-// src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
-// the release stores them, the convolutions' kernel projections and the selector BF16 as stored, the norms' and base
-// kernels' BF16 values as fp32 (exact).
+// src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its projections as
+// the release stores them (NVFP4 planes, or EXL3 mul1 blobs in the exl3 section), the convolutions' kernel
+// projections and the selector BF16 as stored, the norms' and base kernels' BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -66,8 +66,14 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     w->g = d;
     const uint64_t before = weight_bytes_;
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
+    // an EXL3 drafter's projections are mul1 blobs in the exl3 section; the NVFP4 drafter's are planes
+    const TensorRef* fc0 = pack_.find("dflash.fc.0.weight");
+    int k2 = 0;
+    w->exl3 = fc0 && exl3_type(fc0->type, k2);
     for (int j = 0; j < kTaps; ++j)
-        if (!mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc[j], err)) return false;
+        if (w->exl3 ? !exl3_mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc_exl3[j], err)
+                    : !mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc[j], err))
+            return false;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
         !(w->sel_h = bf16_as_stored("dflash.selector.hidden.weight", d.rank, E, reads, file, err)) ||
         !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
@@ -77,10 +83,19 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w->layers[(size_t) l];
         const std::string b = "dflash.blk." + std::to_string(l) + ".";
-        if (!mat(b + "attn_q", qd, E, reads, file, L.q, err) || !mat(b + "attn_k", kd, E, reads, file, L.k, err) ||
-            !mat(b + "attn_v", kd, E, reads, file, L.v, err) || !mat(b + "attn_output", E, qd, reads, file, L.o, err) ||
-            !mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, err) || !mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, err) ||
-            !mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, err))
+        if (w->exl3 ? (!exl3_mat(b + "attn_q", qd, E, reads, file, L.exl3_q, err) ||
+                       !exl3_mat(b + "attn_k", kd, E, reads, file, L.exl3_k, err) ||
+                       !exl3_mat(b + "attn_v", kd, E, reads, file, L.exl3_v, err) ||
+                       !exl3_mat(b + "attn_output", E, qd, reads, file, L.exl3_o, err) ||
+                       !exl3_mat(b + "ffn_gate", d.n_ff, E, reads, file, L.exl3_gate, err) ||
+                       !exl3_mat(b + "ffn_up", d.n_ff, E, reads, file, L.exl3_up, err) ||
+                       !exl3_mat(b + "ffn_down", E, d.n_ff, reads, file, L.exl3_down, err))
+                    : (!mat(b + "attn_q", qd, E, reads, file, L.q, err) || !mat(b + "attn_k", kd, E, reads, file, L.k, err) ||
+                       !mat(b + "attn_v", kd, E, reads, file, L.v, err) ||
+                       !mat(b + "attn_output", E, qd, reads, file, L.o, err) ||
+                       !mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, err) ||
+                       !mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, err) ||
+                       !mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, err)))
             return false;
         if (!(L.conv_a = bf16_as_stored(b + "attn_conv.weight", dyn, E, reads, file, err)) ||
             !(L.conv_f = bf16_as_stored(b + "ffn_conv.weight", dyn, E, reads, file, err)) ||

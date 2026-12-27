@@ -17,11 +17,15 @@ namespace {
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
               const wg::Workspace& ws, cudaStream_t s) {
     wg::pack(x, E, E, rows, act, s);
-    wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
-    c.K = E;
-    c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
-    wg::gemm(c, act, rows, ws, s);
+    if (w.exl3) {
+        exl3_dense_gemm(exl3_of(w.fc_exl3[j]), act, true, j == 0 ? dacc : tmp, E, rows, s);
+    } else {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = E;
+        c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
+        wg::gemm(c, act, rows, ws, s);
+    }
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 
