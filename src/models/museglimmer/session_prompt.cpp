@@ -32,7 +32,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
+        if ((at + n - 1) % kChunk >= kRows && !m_.pack().has_exl3) {   // the prompt path (EXL3 has no prompt kernel yet: decode windows)
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
             try {
