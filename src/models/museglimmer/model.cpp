@@ -338,10 +338,11 @@ uint64_t weight_estimate_bytes(const Pack& pack, bool draft, int64_t context) {
     uint64_t n = 0;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
-        if (t.type == kTypeBF16) {   // a norm: its fp32 factors
+        if (t.type == kTypeBF16 && name != "token_embd.weight") {   // a norm: its fp32 factors
             n += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
         }
+        // The EXL3 pack's BF16 token_embd loads raw (uint16 rows), like packed_card_weight_bytes counts it: 1x, not widened.
         if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
         n += core::cuda_malloc_bytes(t.bytes);
     }
@@ -349,6 +350,16 @@ uint64_t weight_estimate_bytes(const Pack& pack, bool draft, int64_t context) {
     n += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(pack.geo.hd) * 4) +
          core::cuda_malloc_bytes((uint64_t) rope_hi_floats(pack.geo.hd, context) * 4);
     return n;
+}
+
+// The device allocation host-mapping the token embedding would free, when placement may move it (the
+// decide_single_card_placement predicate); 0 when the embedding must stay on the card.
+uint64_t host_mappable_embedding_bytes(const Pack& pack) {
+    const TensorRef* te = pack.find("token_embd.weight");
+    if (!te) return 0;
+    if (te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes) || (pack.has_exl3 && te->type == kTypeBF16))
+        return core::cuda_malloc_bytes(te->bytes);
+    return 0;
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
@@ -453,11 +464,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
     } else {
         // One card: refuse before allocating anything when the weights alone do not fit what is free, instead of
-        // running out of device memory partway through the layers. A split sizes itself in split_fit.
+        // running out of device memory partway through the layers. A split sizes itself in split_fit. Host-mapping
+        // the token embedding (decided below) can still bring the weights under the free bytes, so allow the load
+        // through when the mapped weights fit; placement and the one-conversation check decide from there.
         size_t free_b = 0, total_b = 0;
         if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
             const uint64_t weights = weight_estimate_bytes(pack_, req.draft && g.draft.layers > 0, want);
-            if (weights > free_b)
+            const uint64_t mappable = host_mappable_embedding_bytes(pack_);
+            if (weights > free_b && (mappable == 0 || weights - mappable > free_b))
                 return {model::Status::Error, "museglimmer: out of device memory for " + std::to_string(weights >> 20) +
                                               " MiB of weights, " + std::to_string(free_b >> 20) + " MiB are free"};
         }
