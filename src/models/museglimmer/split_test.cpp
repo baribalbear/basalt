@@ -762,6 +762,38 @@ int main() {
               "auto moves the MXFP8 embedding before spilling global KV");
         check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
 
+        // An EXL3 pack's BF16 token_embd loads raw, so placement counts its stored bytes
+        // (not a float widening) and maps it into pinned host RAM on a tight card.
+        {
+            ask.req.kv_host_vmm = ask.req.kv_host_vmm_auto = false;
+            Pack px;
+            px.geo = p8.geo;
+            px.has_exl3 = true;
+            TensorRef te;
+            te.name = "token_embd.weight";
+            te.type = kTypeBF16;
+            te.shape = {(uint64_t) px.geo.n_embd, (uint64_t) px.geo.vocab_rows()};
+            te.bytes = (uint64_t) px.geo.vocab_rows() * (uint64_t) px.geo.n_embd * 2;
+            px.tensors[te.name] = te;
+            const uint64_t embd_vram = basalt::core::cuda_malloc_bytes(te.bytes);
+            const uint64_t all = packed_card_weight_bytes(px, ask.req, ctx);
+            const uint64_t rope = basalt::core::cuda_malloc_bytes(rope_lo_floats(px.geo.hd) * 4) +
+                                  basalt::core::cuda_malloc_bytes(rope_hi_floats(px.geo.hd, ctx) * 4);
+            check(all == embd_vram + rope, "EXL3 counts the BF16 embedding at its stored bytes");
+            const auto place = [&](uint64_t free, uint64_t pins) {
+                return plan_single_card_placement(px, ask.req, ctx, kv, free, true, pins);
+            };
+            const auto roomy = place(ask.cards[0].total, te.bytes);
+            const uint64_t one_conv = roomy.workspace + roomy.reserve + roomy.conv;
+            const auto fit = place(all + one_conv, te.bytes);
+            check(!fit.map_embd_host && fit.gpu_weights == all, "EXL3 keeps the BF16 embedding on the card at exact fit");
+            const auto tight = place(all + one_conv - 1, te.bytes);
+            check(tight.map_embd_host && tight.host_embedding == te.bytes && tight.gpu_weights == all - embd_vram,
+                  "EXL3 maps the BF16 embedding on a tight card");
+            const auto limited = place(all + one_conv - 1, te.bytes - 1);
+            check(!limited.map_embd_host && limited.gpu_weights == all, "EXL3 keeps the BF16 embedding below the pin budget");
+        }
+
         // Uncounted runtime slack in shared_bytes: 96 MiB for a lone single-card session, 256 MiB for multi-slot or split.
         const auto slack = [&](int sessions, bool split) {
             return shared_bytes(p8.geo, ctx, kv, sessions, false, false, true, kRows, false, -1, false, split) -
