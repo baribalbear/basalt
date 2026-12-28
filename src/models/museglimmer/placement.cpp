@@ -164,6 +164,11 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
         const int l = parse_blk_layer(name);
         if (l >= 0 && l < g.n_layers) continue;   // counted in packed_layer_weight_bytes
         if (t.type == kTypeBF16) {
+            // The EXL3 pack's BF16 token_embd is loaded raw (uint16 rows), not widened to float.
+            if (name == "token_embd.weight") {
+                w += core::cuda_malloc_bytes(t.bytes);
+                continue;
+            }
             w += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
         }
@@ -222,7 +227,8 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     };
     if (is_tight()) {
         const TensorRef* te = pack.find("token_embd.weight");
-        if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
+        if (te && (te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes) || (pack.has_exl3 && te->type == kTypeBF16)))
+            out.try_map_embedding(*te, host_pinnable);
     }
     if (draft && pack.geo.draft.layers > 0 && is_tight()) out.try_map_draft_selectors(pack, host_pinnable);
     return out;

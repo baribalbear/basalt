@@ -517,17 +517,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 err = "token_embd.weight is not BF16 [" + std::to_string(Vr) + "][" + std::to_string(E) + "]";
                 return fail(err);
             }
-            void* p = device_buf(et->bytes);
-            if (!p) return fail("out of device memory loading token_embd");
-            core::LoadItem it;
-            it.file = file;
-            it.off = et->offset;
-            it.bytes = et->bytes;
-            it.dev = p;
-            it.device = load_dev_;
-            reads.add(it);
-            embd_bf16_ = static_cast<uint16_t*>(p);
-            weight_bytes_ += et->bytes;
+            // On a tight single card the placement maps the table into pinned host RAM; the row
+            // kernel reads its device alias. matrix_data handles both allocations and accounting.
+            const uint8_t* p = matrix_data(*et, reads, file, placement.map_embd_host, err);
+            if (!p) return fail(err);
+            embd_bf16_ = reinterpret_cast<const uint16_t*>(p);
         }
         if (!exl3_mat("output", Vr, E, reads, file, head_exl3_, err)) return fail(err);
     } else {
