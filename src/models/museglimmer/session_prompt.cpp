@@ -83,7 +83,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        // EXL3 has no prompt kernel: its pieces run as decode windows, and `forward` only ever holds
+        // kRows rows (Shared::init sizes every buffer for window_rows, stage copies 2 * R tokens).
+        // A grid piece of up to 4096 rows would overflow them, so cut EXL3 pieces to one window.
+        const int n = (int) std::min<int64_t>({r.n_tokens - t0, (at / grid + 1) * grid - at,
+                                               m_.pack().has_exl3 ? (int64_t) kRows : r.n_tokens});
         pics.clear();
         for (int i = 0; i < r.n_images; ++i) {
             const model::PrefillImageSpan& s = r.images[i];
