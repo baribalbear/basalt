@@ -31,11 +31,8 @@ void need(cudaError_t e, const char* what) {
 }
 
 uint16_t f16(float v) {
-    uint32_t u;
-    float f = v;
-    std::memcpy(&u, &f, 4);
-    // round-to-nearest-even via the magic-number trick is overkill for a test fixture: use __float2half
-    return __float2half(v);
+    // the fp16 bits of v (round-to-nearest-even), not the half value
+    return __half_as_ushort(__float2half(v));
 }
 
 // The reference, in double, from exl3.py: W = diag(suh) Hk inner Hn diag(svh), y = W^T x.
@@ -100,7 +97,7 @@ std::vector<double> reference(const std::vector<uint16_t>& trellis, const std::v
     std::vector<double> y((size_t) T * rows);
     for (int t = 0; t < T; ++t) {
         std::vector<double> b(K);
-        for (int64_t i = 0; i < K; ++i) b[(size_t) i] = (double) x[(size_t) t * K + i] * __half2float((half) suh[(size_t) i]);
+        for (int64_t i = 0; i < K; ++i) b[(size_t) i] = (double) x[(size_t) t * K + i] * __half2float(__ushort_as_half(suh[(size_t) i]));
         for (int64_t blk = 0; blk < K / 128; ++blk) {
             std::vector<double> seg(b.begin() + blk * 128, b.begin() + (blk + 1) * 128);
             hadamard_ref(seg);
@@ -115,7 +112,7 @@ std::vector<double> reference(const std::vector<uint16_t>& trellis, const std::v
             for (int64_t i = 0; i < 128; ++i) c[(size_t) blk * 128 + i] = seg[(size_t) i];
         }
         for (int64_t r = 0; r < rows; ++r)
-            y[(size_t) t * rows + r] = c[(size_t) r] * __half2float((half) svh[(size_t) r]);
+            y[(size_t) t * rows + r] = c[(size_t) r] * __half2float(__ushort_as_half(svh[(size_t) r]));
     }
     return y;
 }
@@ -160,6 +157,34 @@ void run_case(int64_t K, int64_t rows, int k2, int T, uint32_t seed) {
     std::snprintf(what, sizeof what, "K=%lld rows=%lld k2=%d T=%d max_err=%.3g max_ref=%.3g", (long long) K,
                   (long long) rows, k2, T, max_err, max_ref);
     check(max_err <= 1e-3 * std::max(1.0, max_ref), what);
+    // the BF16-input path (the text and vision paths feed bf16 rows): x rounded to BF16, round-to-nearest-even
+    std::vector<uint16_t> xb(x.size());
+    std::vector<float> xb_f(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        uint32_t u;
+        std::memcpy(&u, &x[i], 4);
+        const uint32_t r = (u + 0x7fffu + ((u >> 16) & 1u)) & ~0xffffu;
+        xb[i] = (uint16_t) (r >> 16);
+        std::memcpy(&xb_f[i], &r, 4);
+    }
+    uint16_t* d_xb;
+    need(cudaMalloc(&d_xb, xb.size() * 2), "x bf16");
+    need(cudaMemcpy(d_xb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice), "h2d x bf16");
+    mg::exl3_dense_gemm(m, d_xb, true, d_y, rows, T, nullptr);
+    need(cudaGetLastError(), "launch bf16");
+    need(cudaDeviceSynchronize(), "sync bf16");
+    need(cudaMemcpy(got.data(), d_y, got.size() * 4, cudaMemcpyDeviceToHost), "d2h y bf16");
+    const auto want_b = reference(trellis, suh, svh, K, rows, k2, xb_f, T);
+    max_err = 0;
+    max_ref = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        max_err = std::max(max_err, std::abs((double) got[i] - want_b[i]));
+        max_ref = std::max(max_ref, std::abs(want_b[i]));
+    }
+    std::snprintf(what, sizeof what, "bf16 K=%lld rows=%lld k2=%d T=%d max_err=%.3g max_ref=%.3g", (long long) K,
+                  (long long) rows, k2, T, max_err, max_ref);
+    check(max_err <= 1e-3 * std::max(1.0, max_ref), what);
+    cudaFree(d_xb);
     cudaFree(d_t);
     cudaFree(d_suh);
     cudaFree(d_svh);
@@ -174,6 +199,7 @@ int main() {
     run_case(128, 128, 7, 2, 5678);
     run_case(256, 256, 8, 1, 42);
     run_case(128, 256, 3, 4, 99);
+    run_case(1536, 1536, 12, 16, 31337);   // the vision tower's q/k/v/out dims at 6.0 bpw
     if (failures) std::printf("FAIL: %d case(s)\n", failures);
     return failures ? 1 : 0;
 }

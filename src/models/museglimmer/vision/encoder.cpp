@@ -4,6 +4,7 @@
 #include "basalt/core/cuda_error.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/museglimmer/exl3_dense.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -76,10 +77,17 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
         {"v.ln_pre.bias", kTypeBF16, (uint64_t) W * 2, &I::g_pre_b, true},
         {"v.ln_post.weight", kTypeBF16, (uint64_t) W * 2, &I::g_post_w, true},
         {"v.ln_post.bias", kTypeBF16, (uint64_t) W * 2, &I::g_post_b, true},
-        {"v.adapter_fc1", kTypeBF16, (uint64_t) P * 4 * W * 2, &I::g_fc1, false},
-        {"v.adapter_fc2", kTypeBF16, (uint64_t) P * P * 2, &I::g_fc2, false},
-        {"v.projection", kTypeBF16, (uint64_t) E * P * 2, &I::g_proj, false},
     };
+    if (g.exl3) {   // the adapter and projection as EXL3 blobs (trellis, then suh, then svh), as stored
+        const int k2 = g.exl3_k2;
+        globals.push_back({"v.adapter_fc1.weight", 228 + k2, exl3_blob_bytes(4 * W, P, k2), &I::g_fc1, false});
+        globals.push_back({"v.adapter_fc2.weight", 228 + k2, exl3_blob_bytes(P, P, k2), &I::g_fc2, false});
+        globals.push_back({"v.projection.weight", 228 + k2, exl3_blob_bytes(P, E, k2), &I::g_proj, false});
+    } else {
+        globals.push_back({"v.adapter_fc1", kTypeBF16, (uint64_t) P * 4 * W * 2, &I::g_fc1, false});
+        globals.push_back({"v.adapter_fc2", kTypeBF16, (uint64_t) P * P * 2, &I::g_fc2, false});
+        globals.push_back({"v.projection", kTypeBF16, (uint64_t) E * P * 2, &I::g_proj, false});
+    }
     m.g_bytes = m.g_tail = 0;
     for (Want& w : globals) {
         uint64_t& part = w.widen ? m.g_bytes : m.g_tail;
@@ -97,14 +105,29 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     ls.ln1b = slice((uint64_t) W * 4);
     ls.ln2w = slice((uint64_t) W * 4);
     ls.ln2b = slice((uint64_t) W * 4);
-    ls.qkv = slice(mx8_bytes(3 * W, W));
-    ls.qkv_b = slice((uint64_t) 3 * W * 4);
-    ls.out = slice(mx8_bytes(W, W));
-    ls.out_b = slice((uint64_t) W * 4);
-    ls.up = slice(planes_bytes(F, W));
-    ls.up_b = slice((uint64_t) F * 4);
-    ls.down = slice(mx8_bytes(W, F));
-    ls.down_b = slice((uint64_t) W * 4);
+    if (g.exl3) {   // one EXL3 blob per projection; the three attention biases staged one after another
+        const int k2 = g.exl3_k2;
+        ls.q = slice(exl3_blob_bytes(W, W, k2));
+        ls.k = slice(exl3_blob_bytes(W, W, k2));
+        ls.v = slice(exl3_blob_bytes(W, W, k2));
+        ls.qkv_b = slice((uint64_t) 3 * W * 4);
+        ls.out = slice(exl3_blob_bytes(W, W, k2));
+        ls.out_b = slice((uint64_t) W * 4);
+        ls.up = slice(exl3_blob_bytes(W, F, k2));
+        ls.up_b = slice((uint64_t) F * 4);
+        ls.down = slice(exl3_blob_bytes(F, W, k2));
+        ls.down_b = slice((uint64_t) W * 4);
+    } else {
+        ls.q = slice(mx8_bytes(3 * W, W));   // the NVFP4 path reads one stacked qkv matrix here; k and v unused
+        ls.k = ls.v = 0;
+        ls.qkv_b = slice((uint64_t) 3 * W * 4);
+        ls.out = slice(mx8_bytes(W, W));
+        ls.out_b = slice((uint64_t) W * 4);
+        ls.up = slice(planes_bytes(F, W));
+        ls.up_b = slice((uint64_t) F * 4);
+        ls.down = slice(mx8_bytes(W, F));
+        ls.down_b = slice((uint64_t) W * 4);
+    }
     ls.bytes = o;
     return globals;
 }
@@ -150,12 +173,30 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
     for (int l = 0; l < g.layers; ++l) {
         uint8_t* b = m->host + m->g_bytes + m->g_tail + (uint64_t) l * ls.bytes;
         const std::string p = "v.blk." + std::to_string(l) + ".";
-        float s2 = 0.f;
         if (!read(p + "ln1.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln1w, true) ||
             !read(p + "ln1.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln1b, true) ||
             !read(p + "ln2.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln2w, true) ||
-            !read(p + "ln2.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln2b, true) ||
-            !read(p + "attn_qkv.weight", kTypeMxfp8, mx8_bytes(3 * W, W), b + ls.qkv, false) ||
+            !read(p + "ln2.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln2b, true))
+            return false;
+        if (g.exl3) {   // one EXL3 blob per projection, as stored; biases BF16, widened, q then k then v
+            const int k2 = g.exl3_k2;
+            if (!read(p + "attn_q.weight", 228 + k2, exl3_blob_bytes(W, W, k2), b + ls.q, false) ||
+                !read(p + "attn_k.weight", 228 + k2, exl3_blob_bytes(W, W, k2), b + ls.k, false) ||
+                !read(p + "attn_v.weight", 228 + k2, exl3_blob_bytes(W, W, k2), b + ls.v, false) ||
+                !read(p + "attn_q.bias", kTypeBF16, (uint64_t) W * 2, b + ls.qkv_b, true) ||
+                !read(p + "attn_k.bias", kTypeBF16, (uint64_t) W * 2, b + ls.qkv_b + (uint64_t) W * 4, true) ||
+                !read(p + "attn_v.bias", kTypeBF16, (uint64_t) W * 2, b + ls.qkv_b + (uint64_t) 2 * W * 4, true) ||
+                !read(p + "attn_out.weight", 228 + k2, exl3_blob_bytes(W, W, k2), b + ls.out, false) ||
+                !read(p + "attn_out.bias", kTypeBF16, (uint64_t) W * 2, b + ls.out_b, true) ||
+                !read(p + "ffn_up.weight", 228 + k2, exl3_blob_bytes(W, F, k2), b + ls.up, false) ||
+                !read(p + "ffn_up.bias", kTypeBF16, (uint64_t) F * 2, b + ls.up_b, true) ||
+                !read(p + "ffn_down.weight", 228 + k2, exl3_blob_bytes(F, W, k2), b + ls.down, false) ||
+                !read(p + "ffn_down.bias", kTypeBF16, (uint64_t) W * 2, b + ls.down_b, true))
+                return false;
+            continue;
+        }
+        float s2 = 0.f;
+        if (!read(p + "attn_qkv.weight", kTypeMxfp8, mx8_bytes(3 * W, W), b + ls.q, false) ||
             !read(p + "attn_qkv.bias", kTypeBF16, (uint64_t) 3 * W * 2, b + ls.qkv_b, true) ||
             !read(p + "attn_out.weight", kTypeMxfp8, mx8_bytes(W, W), b + ls.out, false) ||
             !read(p + "attn_out.bias", kTypeBF16, (uint64_t) W * 2, b + ls.out_b, true) ||
@@ -177,6 +218,33 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
 bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err) {
     auto m = std::make_unique<Impl>();
     m->g = g;
+    // The pack's tower format is read from the pack itself, not from the kv flag alone: an EXL3 projection's type
+    // id carries its k2, and the kv flag must agree with it.
+    {
+        int t = 0, k2 = 0;
+        uint64_t off = 0, n = 0;
+        if (!find("v.blk.0.attn_out.weight", t, off, n)) {
+            err = "v.blk.0.attn_out.weight: missing or not of the tower's shape";
+            return false;
+        }
+        if (is_exl3_type(t, k2)) {
+            int ta = 0;
+            uint64_t oa = 0, na = 0;
+            if (!find("v.adapter_fc1.weight", ta, oa, na) || !is_exl3_type(ta, k2) || ta != t) {
+                err = "v.adapter_fc1.weight is not the same EXL3 rate as the tower's projections";
+                return false;
+            }
+            if (m->g.exl3 && m->g.exl3_k2 != k2) {
+                err = "the pack's vision exl3_k2 does not match its tensors";
+                return false;
+            }
+            m->g.exl3 = true;
+            m->g.exl3_k2 = k2;
+        } else if (m->g.exl3) {
+            err = "the pack's vision exl3 flag does not match its tensors";
+            return false;
+        }
+    }
     const std::vector<Want> globals = lay_out(*m);
     const Slices& ls = m->ls;
     m->host_bytes = m->g_bytes + m->g_tail + (uint64_t) g.layers * ls.bytes;
@@ -580,11 +648,34 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         cudaStreamWaitEvent(s, m.ready[bi], 0);
         const uint8_t* L = r.layer[bi];
         auto F32 = [&](uint64_t off) { return (const float*) (L + off); };
+        // An EXL3 blob's matrix: trellis, then suh[K], then svh[rows], all fp16 words.
+        auto exl3m = [&](const uint8_t* base, int K, int rows) {
+            const uint16_t* tr = (const uint16_t*) base;
+            const uint64_t tb = exl3_trellis_bytes(K, rows, g.exl3_k2);
+            Exl3DenseMat mat;
+            mat.trellis = tr;
+            mat.suh = tr + tb / 2;
+            mat.svh = mat.suh + K;
+            mat.rows = rows;
+            mat.K = K;
+            mat.k2 = g.exl3_k2;
+            return mat;
+        };
         // attention: q, k, v a chunk of rows at a time, then the window's or frame's attention, then proj
         for (const Chunk& c : chunks) {
             const int r0 = c.r0, rc = c.rows;
-            launch_ln_mx8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
-            mx8(L + m.ls.qkv, 3 * W, W, rc, r.cbuf);
+            if (g.exl3) {
+                launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.hb, s);
+                for (const Piece& p : c.pieces) {
+                    float* dst = r.cbuf + (size_t) (p.r0 - r0) * 3 * W;
+                    exl3_dense_gemm(exl3m(L + m.ls.q, W, W), r.hb + (size_t) (p.r0 - r0) * W, true, dst, 3 * W, p.rows, s);
+                    exl3_dense_gemm(exl3m(L + m.ls.k, W, W), r.hb + (size_t) (p.r0 - r0) * W, true, dst + W, 3 * W, p.rows, s);
+                    exl3_dense_gemm(exl3m(L + m.ls.v, W, W), r.hb + (size_t) (p.r0 - r0) * W, true, dst + 2 * W, 3 * W, p.rows, s);
+                }
+            } else {
+                launch_ln_mx8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
+                mx8(L + m.ls.q, 3 * W, W, rc, r.cbuf);
+            }
             for (const Piece& p : c.pieces)
                 launch_qkv(r.cbuf + (size_t) (p.r0 - r0) * 3 * W, F32(m.ls.qkv_b), r.order, r.inv, pics[(size_t) p.pic].gw, p.r0,
                            p.rows, n, H, q, k, v, s);
@@ -593,22 +684,38 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         else launch_attention(q, k, v, r.blocks, n_win, n, H, att, s);
         for (const Chunk& c : chunks) {
             const int r0 = c.r0, rc = c.rows;
-            launch_mx8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
-            mx8(L + m.ls.out, W, W, rc, r.cbuf);
+            if (g.exl3) {
+                exl3_dense_gemm(exl3m(L + m.ls.out, W, W), att + (size_t) r0 * W, false, r.cbuf, W, rc, s);
+            } else {
+                launch_mx8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
+                mx8(L + m.ls.out, W, W, rc, r.cbuf);
+            }
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.out_b), rc, W, s);
         }
-        // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
-        launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
-        for (const Chunk& c : chunks) {
-            const int r0 = c.r0, rc = c.rows;
-            launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
-            for (const Piece& p : c.pieces)
-                linear(r.hb + (size_t) (p.r0 - r0) * W, r.fc1w, r.cbuf + (size_t) (p.r0 - r0) * F, p.rows, W, F, CUDA_R_16BF,
-                       CUDA_R_16BF, m.up_scale[(size_t) l]);
-            if (!ok) break;
-            launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
-            mx8(L + m.ls.down, W, F, rc, r.cbuf);
-            launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.down_b), rc, W, s);
+        if (g.exl3) {
+            // the MLP on EXL3 blobs: LN as bf16 rows, fc1 into fp32, GELU in place, fc2 into the attention buffer
+            for (const Chunk& c : chunks) {
+                const int r0 = c.r0, rc = c.rows;
+                launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
+                exl3_dense_gemm(exl3m(L + m.ls.up, W, F), r.hb, true, r.cbuf, F, rc, s);
+                launch_bias_gelu_fp32(r.cbuf, F32(m.ls.up_b), rc, F, F, s);
+                exl3_dense_gemm(exl3m(L + m.ls.down, F, W), r.cbuf, false, att + (size_t) r0 * W, W, rc, s);
+                launch_bias_residual(r.x + (size_t) r0 * W, att + (size_t) r0 * W, F32(m.ls.down_b), rc, W, s);
+            }
+        } else {
+            // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
+            launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
+            for (const Chunk& c : chunks) {
+                const int r0 = c.r0, rc = c.rows;
+                launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
+                for (const Piece& p : c.pieces)
+                    linear(r.hb + (size_t) (p.r0 - r0) * W, r.fc1w, r.cbuf + (size_t) (p.r0 - r0) * F, p.rows, W, F, CUDA_R_16BF,
+                           CUDA_R_16BF, m.up_scale[(size_t) l]);
+                if (!ok) break;
+                launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
+                mx8(L + m.ls.down, W, F, rc, r.cbuf);
+                launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.down_b), rc, W, s);
+            }
         }
         cudaEventRecord(m.freed[bi], s);
         if (ok && l + 2 < g.layers) fetch(l + 2);
@@ -645,13 +752,34 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         }
         float* a1 = (float*) r.big2 + (size_t) p.at * W;
         uint16_t* h1 = (uint16_t*) x;
-        linear(sh, r.tail + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
-        if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
-        linear(h1, r.tail + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
-        if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
         float* y = (float*) big1;
-        linear(h1, r.tail + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
-        if (ok) launch_rms(y, nm, E, g.text_eps, s);
+        if (g.exl3) {
+            auto tailm = [&](uint64_t off, int K, int rows) {
+                const uint16_t* tr = (const uint16_t*) (r.tail + off);
+                const uint64_t tb = exl3_trellis_bytes(K, rows, g.exl3_k2);
+                Exl3DenseMat mat;
+                mat.trellis = tr;
+                mat.suh = tr + tb / 2;
+                mat.svh = mat.suh + K;
+                mat.rows = rows;
+                mat.K = K;
+                mat.k2 = g.exl3_k2;
+                return mat;
+            };
+            exl3_dense_gemm(tailm(m.g_fc1, 4 * W, P), sh, true, a1, P, nm, s);
+            if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
+            exl3_dense_gemm(tailm(m.g_fc2, P, P), h1, true, a1, P, nm, s);
+            if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
+            exl3_dense_gemm(tailm(m.g_proj, P, E), h1, true, y, E, nm, s);
+            if (ok) launch_rms(y, nm, E, g.text_eps, s);
+        } else {
+            linear(sh, r.tail + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+            if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
+            linear(h1, r.tail + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+            if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
+            linear(h1, r.tail + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+            if (ok) launch_rms(y, nm, E, g.text_eps, s);
+        }
         out[i].resize((size_t) nm * E);
         ok = ok && cuda_ok(cudaMemcpyAsync(out[i].data(), y, out[i].size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);
     }

@@ -103,6 +103,11 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
     plan = EX.gguf_plan(ck, g, dck, vck, eck)
     drafter_blobs = DEX.plan_blobs(dck, plan.dg) if dck is not None and DEX.is_exl3(dck) else []
     blobs += drafter_blobs
+    if plan.vision_exl3 is not None:
+        import checkpoint_museglimmer_vision_exl3 as VEX
+        blobs += VEX.plan_blobs(ck, plan.vision_exl3)
+        if "vision_exl3" not in meta:
+            bad("the checkpoint's EXL3 vision tower is not recorded in the meta")
     want = {n: t for n, t in meta["tensors"].items() if t.get("section") == "gguf"}
     if list(want) != [it[0] for it in plan.items]:
         bad("the gguf tensor table's names or order differ from the checkpoint's plan")

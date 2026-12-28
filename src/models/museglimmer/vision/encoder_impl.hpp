@@ -14,6 +14,15 @@ constexpr uint64_t kCublasWorkspace = 32ull << 20;
 uint64_t align(uint64_t v) { return (v + 255) & ~255ull; }
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (K / 128) * 132; }
 uint64_t planes_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * K / 2 + (uint64_t) rows * K / 16; }
+uint64_t exl3_trellis_bytes(int64_t K, int64_t rows, int k2) {
+    return (uint64_t) (K / 16) * (uint64_t) (rows / 16) * (uint64_t) (8 * k2) * 2;
+}
+uint64_t exl3_blob_bytes(int64_t K, int64_t rows, int k2) { return exl3_trellis_bytes(K, rows, k2) + 2 * ((uint64_t) K + rows); }
+bool is_exl3_type(int t, int& k2) {
+    if (t < 230 || t > 244) return false;
+    k2 = t - 228;
+    return true;
+}
 
 bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -43,7 +52,7 @@ float bf16f(uint16_t b) {
 
 // a layer's slices in the staged image and in a device layer buffer
 struct Slices {
-    uint64_t ln1w, ln1b, ln2w, ln2b, qkv, qkv_b, out, out_b, up, up_b, down, down_b, bytes;
+    uint64_t ln1w, ln1b, ln2w, ln2b, q, k, v, qkv_b, out, out_b, up, up_b, down, down_b, bytes;
 };
 
 struct ImageEncoder::Impl {

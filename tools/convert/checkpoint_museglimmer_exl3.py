@@ -1,8 +1,9 @@
 """A museglimmer pack from an EXL3 (ExLlamaV3) checkpoint of Muse Glimmer 1.5: the text projections as native
 EXL3 mul1 trellis blobs in a new `exl3` section, the token embedding and the norms as stored, the output head
 as a trellis blob, and -- with --vision-from and --drafter -- the NVFP4 release's vision tower and DFlash 2
-drafter byte for byte (checkpoint_museglimmer.py's MXFP8 path takes the tower the same way; the EXL3 tower is
-not read, the engine's vision encoder runs the NVFP4 release's tower). An EXL3 --drafter instead puts its
+drafter byte for byte (checkpoint_museglimmer.py's MXFP8 path takes the tower the same way). Without
+--vision-from, a checkpoint carrying its own EXL3 vision tower keeps it: its projections become exl3 blobs
+(checkpoint_museglimmer_vision_exl3.py), its norms and biases BF16 as stored. An EXL3 --drafter instead puts its
 projections in the exl3 section as mul1 blobs (checkpoint_museglimmer_drafter_exl3.py).
 
 Nothing is requantized. Every projection's trellis, suh and svh bytes are copied as stored, in checkpoint tile
@@ -61,10 +62,10 @@ def _geometry(ck: M.Checkpoint) -> M.Geometry:
     if q.get("quant_method") != "exl3":
         raise S.ConvertError(f"config.json: quantization_config.quant_method is {q.get('quant_method')!r}, expected "
                              "'exl3' (use checkpoint_museglimmer.py for the NVFP4 release or a BF16 checkpoint)")
-    if q.get("codebook") != "mul1":
+    if q.get("codebook") not in (None, "mul1"):
         raise S.ConvertError(f"config.json: codebook {q.get('codebook')!r}; only mul1 is read")
-    if not q.get("bits") or not q.get("head_bits"):
-        raise S.ConvertError("config.json: an EXL3 checkpoint needs bits and head_bits")
+    # No `bits` / `head_bits` required: KFC and Ember checkpoints name neither. The rate of every blob is read
+    # from its trellis words, and the mul1 markers are checked against the tensors (exl3_checkpoint.py, Blob).
     # M.Geometry refuses a quantisation_config it does not know; run its geometry checks by hand instead.
     g = object.__new__(M.Geometry)
     g.__dict__.update(_text_geometry(ck))
@@ -201,6 +202,11 @@ def gguf_plan(ck: M.Checkpoint, g: M.Geometry, dck: M.Checkpoint | None, vck: M.
     plan.vck = _tower(ck, g, vck)
     if plan.vck is not None:
         V.add(plan, plan.vck)
+    plan.vision_exl3 = None
+    if plan.vck is None:
+        import checkpoint_museglimmer_vision_exl3 as VEX
+        if VEX.present(ck):
+            plan.vision_exl3 = VEX.add_gguf(plan, ck)   # the checkpoint's own EXL3 tower; its blobs follow in build()
     return plan
 
 
@@ -241,7 +247,8 @@ def model_kv(ck: M.Checkpoint, g: M.Geometry, name: str, dg=None, vck=None) -> d
     return kv
 
 
-def meta_json(a, ck: M.Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, vck=None, eck=None) -> dict:
+def meta_json(a, ck: M.Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, vck=None, eck=None,
+              vision_exl3=False) -> dict:
     meta = {
         "format": "basalt", "version": 2, "name": name, "arch": M.ARCH,
         "converter": {"tool": "tools/convert/convert.py", "module": "checkpoint_museglimmer_exl3.py"},
@@ -265,6 +272,9 @@ def meta_json(a, ck: M.Checkpoint, kv: dict, tens: dict, name: str, fingerprint,
         meta["drafter"] = DEX.record(dck, fingerprint) if DEX.is_exl3(dck) else D.record(dck, fingerprint)
     if vck is not None:
         meta["vision"] = V.record(vck, fingerprint)
+    if vision_exl3:
+        import checkpoint_museglimmer_vision_exl3 as VEX
+        meta["vision_exl3"] = VEX.record(ck)
     if eck is not None:
         meta["embedding"] = {"dir": eck.dir.name,
                              "config_sha256": hashlib.sha256((eck.dir / "config.json").read_bytes()).hexdigest(),
@@ -298,8 +308,14 @@ def build(a, Job, fingerprint, die) -> None:
         plan = gguf_plan(ck, g, dck, vck, eck)
         drafter_blobs = DEX.plan_blobs(dck, plan.dg) if dck is not None and DEX.is_exl3(dck) else []
         blobs += drafter_blobs
+        if plan.vision_exl3 is not None:
+            import checkpoint_museglimmer_vision_exl3 as VEX
+            blobs += VEX.plan_blobs(ck, plan.vision_exl3)
         name = a.name or "Muse Glimmer 1.5 30B EXL3"
         kv = model_kv(ck, g, name, plan.dg, plan.vck)
+        if plan.vision_exl3 is not None:
+            import checkpoint_museglimmer_vision_exl3 as VEX
+            kv.update(VEX.kv(ck, plan.vision_exl3))
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -329,7 +345,8 @@ def build(a, Job, fingerprint, die) -> None:
                                                  "shape": [b.K, b.rows], "bytes": b.nbytes, "offset": off,
                                                  "k2": b.k2, "section": "exl3"}
             job.bytes("exl3.layout", layout_text(blobs, xoffs).encode())
-            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, plan.vck, eck)
+            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, plan.vck, eck,
+                             vision_exl3=plan.vision_exl3 is not None)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
         w.close()
         ok = True

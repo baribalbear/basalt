@@ -57,6 +57,9 @@ class Checkpoint:
                 self.t[k] = (p, base + a, v["dtype"], list(v["shape"]), b - a)
                 if p in self.shards or HCSIDE.match(k):
                     self.order.append(k)
+                elif p.name == "model-vision-exl3.safetensors" and k.startswith(
+                        ("model.vision_tower.", "model.vision_adapter.", "model.vision_projection.")):
+                    pass                                  # an EXL3 tower beside the shards: in `t`, not the visit order
                 elif not SKIP.match(k):
                     raise S.ConvertError(f"{p.name} is not a model-NNNNN-of-NNNNN shard and holds {k}, which would be "
                                          "dropped; only the n-gram table, drafter, vision and hyper-connection tensors may live there")

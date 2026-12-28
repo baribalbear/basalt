@@ -4,6 +4,7 @@
 // y = Hn (inner^T (Hk (suh * x))) * svh; both Hadamards run unnormalized, so the result is divided by 128.
 #include "basalt/models/museglimmer/exl3_dense.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -89,9 +90,9 @@ __global__ void exl3_dense_kernel(const uint16_t* trellis, const uint16_t* suh, 
     __syncthreads();
     for (int64_t kblock = 0; kblock < K / 128; ++kblock) {
         const int64_t k0 = kblock * 128;
-        float xv = x_bf16 ? __half2float((half) ((const uint16_t*) x)[token * K + k0 + o])
+        float xv = x_bf16 ? __bfloat162float(__ushort_as_bfloat16(((const uint16_t*) x)[token * K + k0 + o]))
                           : ((const float*) x)[token * K + k0 + o];
-        b[o] = xv * __half2float((half) suh[k0 + o]);
+        b[o] = xv * __half2float(__ushort_as_half(suh[k0 + o]));
         __syncthreads();
         hadamard128(b);
         for (int kt = 0; kt < 8; ++kt) {
@@ -108,7 +109,7 @@ __global__ void exl3_dense_kernel(const uint16_t* trellis, const uint16_t* suh, 
         __syncthreads();
     }
     hadamard128(c);
-    y[token * ld_y + nblock * 128 + o] = c[o] * __half2float((half) svh[nblock * 128 + o]) / 128.0f;
+    y[token * ld_y + nblock * 128 + o] = c[o] * __half2float(__ushort_as_half(svh[nblock * 128 + o])) / 128.0f;
 }
 
 __global__ void exl3_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
