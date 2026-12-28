@@ -344,7 +344,7 @@ __global__ void __launch_bounds__(kThreads) embed_bf16_kernel(const uint16_t* __
 void embed_rows_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
                      bool norm) {
     if (rows <= 0) return;
-    if (width % 32) throw std::invalid_argument("museglimmer embed_rows_bf16: a width not a multiple of 32");
+    if (width % 32) basalt::throw_invalid("museglimmer embed_rows_bf16: a width not a multiple of 32");
     const size_t smem = (size_t) width * sizeof(float);
     cudaFuncSetAttribute(embed_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(embed_bf16_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, tokens,

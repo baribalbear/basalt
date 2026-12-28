@@ -366,6 +366,7 @@ private:
     const uint8_t* matrix_data(const TensorRef& t, core::LoadPlan& reads, int file, bool host, std::string& err, void* dst = nullptr);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
              bool host = false);
+    bool exl3_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Exl3Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
                  bool host, void* dst = nullptr);
