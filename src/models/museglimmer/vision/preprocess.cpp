@@ -140,13 +140,16 @@ bool read_geometry(const core::Json& kv, int text_width, float text_eps, Geometr
     if ((!f || !f->is_array()) && missing.empty()) missing = A + "full_attention_pattern";
     g.text_width = text_width;
     g.text_eps = text_eps;
+    if (const core::Json* x = kv.get(A + "exl3"); x && x->is_number()) g.exl3 = x->num() != 0.0;   // optional: NVFP4 packs lack it
+    if (const core::Json* x = kv.get(A + "exl3_k2"); x && x->is_number()) g.exl3_k2 = (int) x->num();
     if (!missing.empty()) {
         err = "the pack has no vision tower (" + missing + ")";
         return false;
     }
     if (g.layers < 1 || (int) g.full.size() != g.layers || g.heads < 1 || g.width != g.heads * 96 || g.width % 128 || g.ff % 128 ||
         g.patch != 14 || g.merge != 2 || g.temporal != 2 || g.grid < 1 || g.proj_hidden % 128 || g.proj_hidden < 128 ||
-        g.max_image_tokens < 1 || g.max_frame_tokens < 1 || ratio < 1 || g.video_pool * g.video_pool != ratio || text_width % 128) {
+        g.max_image_tokens < 1 || g.max_frame_tokens < 1 || ratio < 1 || g.video_pool * g.video_pool != ratio || text_width % 128 ||
+        (g.exl3 && (g.exl3_k2 < 2 || g.exl3_k2 > 16))) {
         err = "a Muse Glimmer vision tower this engine does not run (heads of 96, 14-pixel patches, a 2 x 2 merge, 2-frame patches, "
               "a video compression ratio that is a square)";
         return false;

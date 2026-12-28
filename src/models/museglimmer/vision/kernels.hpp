@@ -60,6 +60,8 @@ void launch_post_pool_shuffle(const float* x, const int32_t* at, const float* w,
 
 /// y[i] = bf16(gelu_erf(x[i])) for `count` values.
 void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s);
+/// x[r][c] = gelu_erf(x[r][c] + bias[c]) in place, `rows` rows of `cols` (ld apart): the EXL3 MLP's fc1 output.
+void launch_bias_gelu_fp32(float* x, const float* bias, int rows, int cols, int ld, cudaStream_t s);
 /// Each of `rows` rows of `cols` scaled by rsqrt(mean(x^2) + eps), in place.
 void launch_rms(float* x, int rows, int cols, float eps, cudaStream_t s);
 
