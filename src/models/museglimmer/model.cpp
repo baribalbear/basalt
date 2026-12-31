@@ -844,8 +844,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const std::string kv_note =
         kv_host_vmm_ ? " (" + std::to_string(spilled) + " of " + std::to_string(globals) + " global layers in host NUMA VMM)" : std::string();
     if (host_embedding_bytes_ > 0)
-        basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (token_embd mapped); context %lld x %llu sessions, %s KV%s",
-                          (double) weight_bytes_ / (double) kGiB, fmt, (double) host_embedding_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
+        basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (%s mapped); context %lld x %llu sessions, %s KV%s",
+                          (double) weight_bytes_ / (double) kGiB, fmt, (double) host_embedding_bytes_ / (double) kGiB,
+                          host_draft_bytes_ == 0 ? "token_embd"
+                          : host_draft_bytes_ == host_embedding_bytes_ ? "drafter codebooks"
+                                                                       : "token_embd + drafter codebooks",
+                          (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
     else
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV%s",
                           (double) weight_bytes_ / (double) kGiB, fmt, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
@@ -1038,7 +1042,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
-    p.host.pinned = pl.host_embedding;
+    p.host.pinned = pl.host_embedding + (req.draft && pack.geo.draft.layers > 0 ? drafter_host_codebook_bytes(pack) : 0);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
         kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
@@ -1103,12 +1107,24 @@ uint64_t drafter_card_bytes(const Pack& pack) {
     DraftSlab slab;
     const bool packed = make_draft_slab(pack, slab);
     if (packed) n += core::cuda_malloc_bytes(slab.slab_bytes);
+    const bool host_books = drafter_host_codebook_bytes(pack) > 0;
     for (const auto& [name, t] : pack.tensors) {
         if (!name.starts_with("dflash.")) continue;
         int rate_n = 0;
         if (packed && stq_pair_type(t.type, rate_n)) continue;
+        if (host_books && (name == "dflash.selector.pred" || name == "dflash.selector.succ")) continue;   // mapped host RAM
         n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     }
+    return n;
+}
+
+uint64_t drafter_host_codebook_bytes(const Pack& pack) {
+    const TensorRef* fc0 = pack.find("dflash.fc.0.weight");
+    int k2 = 0;
+    if (!fc0 || !exl3_type(fc0->type, k2)) return 0;   // drafter_load.cpp's w->exl3 test
+    uint64_t n = 0;
+    for (const char* name : {"dflash.selector.pred", "dflash.selector.succ"})
+        if (const TensorRef* t = pack.find(name)) n += t->bytes;
     return n;
 }
 

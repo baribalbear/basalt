@@ -184,10 +184,14 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     out.conv = conv;
     const uint64_t need = out.workspace + out.reserve + out.conv;
     const bool tight = vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
-    if (tight) {
-        const TensorRef* te = pack.find("token_embd.weight");
-        if (te && (te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes) || (pack.has_exl3 && te->type == kTypeBF16)))
-            out.try_map_embedding(*te, host_pinnable);
+    const TensorRef* te = pack.find("token_embd.weight");
+    if (te && pack.has_exl3 && te->type == kTypeBF16) {
+        // The EXL3 pack's BF16 table (2.5 GiB for Muse Glimmer) is read one row per token, so like Ember it lives in mapped
+        // pinned host RAM whenever the pin budget holds it, tight card or not: the card keeps those bytes for KV and the
+        // prompt chunk. The kernels read the same bytes through the device alias.
+        out.try_map_embedding(*te, host_pinnable);
+    } else if (tight && te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) {
+        out.try_map_embedding(*te, host_pinnable);
     }
     return out;
 }
