@@ -354,9 +354,10 @@ uint64_t host_mappable_embedding_bytes(const Pack& pack) {
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
                       int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split, bool has_stq_drafter,
-                      bool drafter_blas) {
+                      bool drafter_blas, bool has_exl3) {
     Pack p;
     p.geo = g;
+    p.has_exl3 = has_exl3;   // attach_bytes lays out EXL3's shared buffers and leaves out its unused prompt-path drafter buffers
     p.has_stq = has_stq || has_stq_drafter;
     p.has_stq_trunk = has_stq;
     p.has_stq_drafter = has_stq_drafter;
@@ -750,7 +751,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     pool_spares_ = {spare + vision_extra};
     const auto one_conv_with = [&](int alloc_slots) {
         return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, verify_rows(), kv_host_vmm_,
-                            alloc_slots, false, false, pack_.stq_drafter(), pack_.drafter_blas) +
+                            alloc_slots, false, false, pack_.stq_drafter(), pack_.drafter_blas, pack_.has_exl3) +
                spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
@@ -766,7 +767,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const auto all_fit = [&](uint64_t free) {
             return device_kv_fits(kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran), kv_floor_,
                                   shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8,
-                                               verify_rows(), false, 0, false, false, pack_.stq_drafter(), pack_.drafter_blas),
+                                               verify_rows(), false, 0, false, false, pack_.stq_drafter(), pack_.drafter_blas,
+                                               pack_.has_exl3),
                                   spare + vision_extra, kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows()), free);
         };
         pick_chunk();
@@ -829,7 +831,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         std::string advice = "lower --max-context";
         if (want > 1024) {   // even the smallest context: no context fits, so say what to change instead
             const uint64_t min_conv =
-                shared_bytes(g, 1024, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows()) + spare + vision_extra +
+                shared_bytes(g, 1024, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, -1, false,
+                             false, false, true, pack_.has_exl3) + spare + vision_extra +
                 kSessionOwn + conv_bytes(g, 1024, kv_, has_drafter(), verify_rows());
             if (min_conv > free_b)
                 advice = "no context fits: even 1,024 needs " + std::to_string(min_conv >> 20) + " MiB" +
@@ -841,7 +844,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const int rows = verify_rows();
         const auto scratch = [&](bool d) {
             return shared_bytes(g, want, kv_, (int) n_sess, d, pack_.stq_trunk(), pack_.mx8, rows, kv_host_vmm_, alloc_slots, false, false,
-                                pack_.stq_drafter(), pack_.drafter_blas);
+                                pack_.stq_drafter(), pack_.drafter_blas, pack_.has_exl3);
         };
         const uint64_t sh = scratch(dr), sh0 = dr ? scratch(false) : sh;
         const uint64_t fixed = pool_fixed_bytes(g, dr, rows), fixed0 = pool_fixed_bytes(g, false, rows);
