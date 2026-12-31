@@ -1,8 +1,9 @@
 // src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
 // the release stores them and any STQ_PAIR1 projections in one slab (or EXL3 mul1 blobs in the exl3 section), the
 // convolutions' kernel projections and selector hidden projection BF16 or STQ_PAIR1, the selector codebooks BF16 as
-// stored (an EXL3 drafter's in mapped pinned host RAM, as Ember keeps them; an NVFP4 drafter's there only on a tight card),
-// and the norms' and base kernels' BF16 values as fp32 (exact).
+// stored (an EXL3 drafter's in mapped pinned host RAM, as Ember keeps them, with its projections too when the card has no
+// room for them: place_exl3_drafter; an NVFP4 drafter's there only on a tight card), and the norms' and base kernels'
+// BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -181,9 +182,9 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     const TensorRef* fc0 = pack_.find("dflash.fc.0.weight");
     int k2 = 0;
     w->exl3 = fc0 && exl3_type(fc0->type, k2);
-    // An EXL3 drafter's matrices go to mapped pinned host RAM (drafter_tensor_on_host): on the card its 1.04 GiB leave a 16 GB
-    // card no room for --spec 16 at any context. Its norms, bases and rings stay on the card.
-    const bool host = w->exl3;
+    // An EXL3 drafter's matrices go on the card when place_exl3_drafter found room (pack_.exl3_drafter_card), else to mapped
+    // pinned host RAM (drafter_tensor_on_host), which the window reads over PCIe several times. Norms, bases, rings: card.
+    const bool host = w->exl3 && !pack_.exl3_drafter_card;
     const uint64_t pinned_before = host_embedding_bytes_;
     const auto ex = [&](const std::string& name, int64_t rows, int64_t K, Exl3Mat& m) {
         return exl3_mat(name, rows, K, reads, file, m, err, host);
@@ -233,9 +234,10 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     w->bytes = weight_bytes_ - before;
     // all this drafter mapped (matrix_data counts every mapped tensor in host_embedding_bytes_), codebooks included
     host_draft_bytes_ = host_embedding_bytes_ - pinned_before;
-    if (host) {
-        basalt::log::info("basalt museglimmer", "drafter: DFlash 2 EXL3, %d layers, blocks of %d, %.2f GiB on the card + %.2f GiB in mapped pinned RAM",
-                          d.layers, d.block, (double) w->bytes / (double) (1ull << 30), (double) host_draft_bytes_ / (double) (1ull << 30));
+    if (w->exl3) {
+        basalt::log::info("basalt museglimmer", "drafter: DFlash 2 EXL3, %d layers, blocks of %d, %.2f GiB on the card + %.2f GiB in mapped pinned RAM (%s)",
+                          d.layers, d.block, (double) w->bytes / (double) (1ull << 30), (double) host_draft_bytes_ / (double) (1ull << 30),
+                          host ? "projections and codebooks" : "codebooks");
     } else if (w->has_stq) {
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card (%s)",
                           d.layers, d.block, (double) w->bytes / (double) (1ull << 30),

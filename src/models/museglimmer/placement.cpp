@@ -9,6 +9,9 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace basalt::models::museglimmer {
 namespace {
 
@@ -302,7 +305,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         }
     }
     std::optional<uint64_t> embd_pinnable = host_pinnable;
-    if (drafter && embd_pinnable.has_value()) {   // an EXL3 drafter's mapped matrices and codebooks pin beside it (load_drafter)
+    if (drafter && embd_pinnable.has_value()) {   // an EXL3 drafter's mapped codebooks (and matrices, unless on the card) pin beside it
         const uint64_t draft_host_b = drafter_host_bytes(pack);
         *embd_pinnable = *embd_pinnable > draft_host_b ? *embd_pinnable - draft_host_b : 0;
     }
@@ -337,6 +340,26 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
     device.kv_host_vmm_auto = true;  // size device KV while preserving the automatic placement policy
     return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
+}
+
+// Mapped, the EXL3 drafter's ~1.2 GiB are read over PCIe several times per decode window (exl3h on lair: ~250 ms a window at
+// --spec 16, slower than --spec 0). On the card they cost VRAM the context would use, so they go there only when the whole
+// placement still fits; the codebooks, a few rows gathered per draft, stay mapped like Ember's (8def30c).
+const char* place_exl3_drafter(Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+                               bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes, bool kv_auto) {
+    pack.exl3_drafter_card = false;
+    if (!req.draft || pack.geo.draft.layers <= 0 || drafter_host_codebook_bytes(pack) == 0) return "";
+    if (const char* e = std::getenv("BASALT_EXL3_DRAFTER_HOST"); e && std::strcmp(e, "1") == 0)
+        return "mapped (BASALT_EXL3_DRAFTER_HOST=1)";
+    if (!vram_known) return "mapped (free VRAM unknown)";
+    pack.exl3_drafter_card = true;
+    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, free_vram, true, host_pinnable, adapter_bytes)
+                                           : plan_single_card_placement(pack, req, want, kv, free_vram, true, host_pinnable, adapter_bytes);
+    // what the one-conversation check counts past the placement (the window graphs, the table slack), as auto leaves it
+    const uint64_t need = pl.gpu_weights + pl.workspace + pl.reserve + pl.conv + kSessionGraphs + kAutoTableSlack;
+    if (need <= free_vram) return "on the card, codebooks mapped";
+    pack.exl3_drafter_card = false;
+    return "mapped (no room on the card)";
 }
 
 int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,

@@ -68,6 +68,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // device-resident and decides spill after that re-measure, so it pays the base term here.
     const uint64_t runtime_b = kv_host_vmm && !kv_auto ? kRuntimeKvHostBytes : kRuntimeBytes;
     const uint64_t place_free = c.free > runtime_b ? c.free - runtime_b : 0;
+    (void) place_exl3_drafter(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense, kv_auto);   // as plan() places it
     if (kv_auto) {   // plan()'s chunk, beside the weights without the token table where the RAM can hold it
         SingleCardPlacement lean = plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
         if (const TensorRef* t = pack.find("token_embd.weight")) lean.try_map_embedding(*t, host_pinnable);

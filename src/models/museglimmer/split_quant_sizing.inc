@@ -400,6 +400,12 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
                   "an EXL3 drafter maps its EXL3 blobs, codebooks and BF16 projections");
             check(drafter_card_bytes(pd) == basalt::core::cuda_malloc_bytes(2048), "an EXL3 drafter keeps only its norms on the card");
             check(nv_card > drafter_card_bytes(pd), "the NVFP4 drafter's card bytes count its matrices");
+            pd.exl3_drafter_card = true;   // place_exl3_drafter found room: projections on the card, codebooks mapped
+            check(drafter_host_bytes(pd) == 2 * book, "an EXL3 drafter on the card maps only its codebooks");
+            check(drafter_card_bytes(pd) == basalt::core::cuda_malloc_bytes(2048) + basalt::core::cuda_malloc_bytes(4096) +
+                                                basalt::core::cuda_malloc_bytes(256ull * 512 * 2) +
+                                                basalt::core::cuda_malloc_bytes(128ull * 512 * 2),
+                  "an EXL3 drafter on the card counts its blobs and BF16 projections as stored");
         }
 
         if (host) {

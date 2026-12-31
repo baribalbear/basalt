@@ -236,6 +236,12 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
 /// plan_single_card_placement for `--kv-resident auto`: every cell in VRAM, less what the check after it counts past that.
 SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes);
+/// Where a running EXL3 drafter's projections load, set in pack.exl3_drafter_card: on the card when the single-card placement
+/// with them there (plan_auto_placement for `--kv-resident auto`, every cell in VRAM) fits the free VRAM with the window
+/// graphs' margin, else mapped pinned RAM. BASALT_EXL3_DRAFTER_HOST=1 forces mapping (A/B tests). The codebooks stay mapped.
+/// Returns the placement for the startup line ("" when no EXL3 drafter runs).
+const char* place_exl3_drafter(Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
+                               bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes, bool kv_auto);
 /// One conversation's device caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
 /// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
@@ -412,7 +418,8 @@ private:
     std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
     uint64_t host_selector_bytes_ = 0;
-    uint64_t host_draft_bytes_ = 0;   ///< of host_embedding_bytes_: the EXL3 drafter's selector codebooks, mapped
+    uint64_t host_draft_bytes_ = 0;   ///< of host_embedding_bytes_: the EXL3 drafter's mapped tensors (codebooks, projections unless on the card)
+    const char* draft_place_ = "";    ///< place_exl3_drafter's answer, for the startup weights line
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     Exl3Mat head_exl3_;                    ///< the output head, when the pack is EXL3 (head_ stays empty)
@@ -538,8 +545,8 @@ uint64_t drafter_card_bytes(const Pack& pack);
 /// The EXL3 drafter's selector codebooks (BF16 [vocab][rank] each), which load into mapped pinned host RAM: the candidate
 /// kernels gather a few rows per draft, as Ember serves them. 0 for an NVFP4 or STQ_PAIR1 drafter, whose codebooks stay on the card.
 uint64_t drafter_host_codebook_bytes(const Pack& pack);
-/// Whether a tensor of the drafter loads into mapped pinned host RAM: an EXL3 drafter's projections (its EXL3 blobs, the BF16
-/// selector and convolution kernel projections) and its codebooks. Its norms and bases (fp32 on the card), and every tensor of
+/// Whether a tensor of the drafter loads into mapped pinned host RAM: an EXL3 drafter's codebooks, and its projections (its
+/// EXL3 blobs, the BF16 selector and convolution kernel projections) unless pack.exl3_drafter_card puts them on the card. Its norms and bases (fp32 on the card), and every tensor of
 /// an NVFP4 or STQ_PAIR1 drafter, stay on the card. The decode window reads the mapped ones through their device aliases.
 bool drafter_tensor_on_host(const Pack& pack, const std::string& name, const TensorRef& t);
 /// The bytes of drafter_tensor_on_host's tensors: what a drafter adds to the pinned RAM (0 for a drafter wholly on the card).
