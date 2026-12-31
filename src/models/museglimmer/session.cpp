@@ -173,7 +173,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.stq_trunk(), stage_cells, pack.mx8, min_stage_bytes,
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft && !pack.has_exl3, pack.stq_trunk(), stage_cells, pack.mx8, min_stage_bytes,
                                                      split, pack.stq_drafter(), pack.drafter_blas));
     int32_t* pick = nullptr;
     float* lp = nullptr;

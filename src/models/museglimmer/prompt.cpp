@@ -290,7 +290,9 @@ void PromptPath::free_base() {
 
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
-    const bool use_draft = m_->has_drafter();
+    // An EXL3 pack's prompt runs as decode windows (session_prompt.cpp), whose taps use the window's DraftScratch: the
+    // drafter's chunk buffers here would sit unused
+    const bool use_draft = m_->has_drafter() && !m_->pack().has_exl3;
     const bool has_stq = m_->pack().stq_trunk(), mx8 = m_->pack().mx8;
     const bool has_stq_drafter = !later_split_ && m_->pack().stq_drafter(), drafter_blas = m_->pack().drafter_blas;
     Carve c;

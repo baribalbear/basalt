@@ -118,10 +118,10 @@ bool MuseGlimmerModel::stq_tensor_into_dev(const std::string& tensor_name, int64
 
 bool MuseGlimmerModel::bf16_or_stq(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
                                    uint8_t* slab_base, const DraftSlab* slab, const uint16_t*& bf16, StqMat& stq,
-                                   std::string& err) {
+                                   std::string& err, bool host) {
     const TensorRef* t = pack_.find(name);
     int rate_n = 0;
-    if (t && stq_pair_type(t->type, rate_n)) {
+    if (t && stq_pair_type(t->type, rate_n)) {   // STQ_PAIR1 stays on the card (an EXL3 drafter has none)
         if (slab && slab_base) {
             auto it = slab->offsets.find(name);
             if (it != slab->offsets.end() && it->second <= slab->slab_bytes)
@@ -135,7 +135,7 @@ bool MuseGlimmerModel::bf16_or_stq(const std::string& name, int64_t rows, int64_
         }
         return stq_tensor_into_dev(name, rows, cols, reads, file, p, t->bytes, stq, err);
     }
-    bf16 = bf16_as_stored(name, rows, cols, reads, file, err);
+    bf16 = bf16_as_stored(name, rows, cols, reads, file, err, host);
     return bf16 != nullptr;
 }
 
@@ -181,13 +181,20 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     const TensorRef* fc0 = pack_.find("dflash.fc.0.weight");
     int k2 = 0;
     w->exl3 = fc0 && exl3_type(fc0->type, k2);
+    // An EXL3 drafter's matrices go to mapped pinned host RAM (drafter_tensor_on_host): on the card its 1.04 GiB leave a 16 GB
+    // card no room for --spec 16 at any context. Its norms, bases and rings stay on the card.
+    const bool host = w->exl3;
+    const uint64_t pinned_before = host_embedding_bytes_;
+    const auto ex = [&](const std::string& name, int64_t rows, int64_t K, Exl3Mat& m) {
+        return exl3_mat(name, rows, K, reads, file, m, err, host);
+    };
     for (int j = 0; j < kTaps; ++j)
-        if (w->exl3 ? !exl3_mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc_exl3[j], err)
+        if (w->exl3 ? !ex("dflash.fc." + std::to_string(j), E, E, w->fc_exl3[j])
                     : !load_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j]))
             return false;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
         !bf16_or_stq("dflash.selector.hidden.weight", d.rank, E, reads, file, slab_base, has_slab ? &slab : nullptr,
-                     w->sel_h, w->stq_sel_h, err) ||
+                     w->sel_h, w->stq_sel_h, err, host) ||
         // an EXL3 drafter's codebooks go to mapped host RAM like Ember's (drafter_host_codebook_bytes): rows gathered per draft
         !(w->pred = w->exl3 ? bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err, true)
                             : load_selector("dflash.selector.pred", g.n_vocab, d.rank)) ||
@@ -199,13 +206,10 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w->layers[(size_t) l];
         const std::string b = "dflash.blk." + std::to_string(l) + ".";
-        if (w->exl3 ? (!exl3_mat(b + "attn_q", qd, E, reads, file, L.exl3_q, err) ||
-                       !exl3_mat(b + "attn_k", kd, E, reads, file, L.exl3_k, err) ||
-                       !exl3_mat(b + "attn_v", kd, E, reads, file, L.exl3_v, err) ||
-                       !exl3_mat(b + "attn_output", E, qd, reads, file, L.exl3_o, err) ||
-                       !exl3_mat(b + "ffn_gate", d.n_ff, E, reads, file, L.exl3_gate, err) ||
-                       !exl3_mat(b + "ffn_up", d.n_ff, E, reads, file, L.exl3_up, err) ||
-                       !exl3_mat(b + "ffn_down", E, d.n_ff, reads, file, L.exl3_down, err))
+        if (w->exl3 ? (!ex(b + "attn_q", qd, E, L.exl3_q) || !ex(b + "attn_k", kd, E, L.exl3_k) ||
+                       !ex(b + "attn_v", kd, E, L.exl3_v) || !ex(b + "attn_output", E, qd, L.exl3_o) ||
+                       !ex(b + "ffn_gate", d.n_ff, E, L.exl3_gate) || !ex(b + "ffn_up", d.n_ff, E, L.exl3_up) ||
+                       !ex(b + "ffn_down", E, d.n_ff, L.exl3_down))
                     : (!load_proj(b + "attn_q", qd, E, L.q, L.stq_q) || !load_proj(b + "attn_k", kd, E, L.k, L.stq_k) ||
                        !load_proj(b + "attn_v", kd, E, L.v, L.stq_v) || !load_proj(b + "attn_output", E, qd, L.o, L.stq_o) ||
                        !load_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
@@ -217,9 +221,9 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             return false;
         }
         if (!bf16_or_stq(b + "attn_conv.weight", dyn, E, reads, file, slab_base, has_slab ? &slab : nullptr,
-                         L.conv_a, L.stq_conv_a, err) ||
+                         L.conv_a, L.stq_conv_a, err, host) ||
             !bf16_or_stq(b + "ffn_conv.weight", dyn, E, reads, file, slab_base, has_slab ? &slab : nullptr,
-                         L.conv_f, L.stq_conv_f, err) ||
+                         L.conv_f, L.stq_conv_f, err, host) ||
             !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
             !(L.q_norm = f32_of_bf16(b + "attn_q_norm.weight", d.hd, err)) || !(L.k_norm = f32_of_bf16(b + "attn_k_norm.weight", d.hd, err)) ||
             !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))
@@ -227,7 +231,12 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         if (L.stq_conv_a.blob || L.stq_conv_f.blob) w->has_stq = true;
     }
     w->bytes = weight_bytes_ - before;
-    if (w->has_stq) {
+    // all this drafter mapped (matrix_data counts every mapped tensor in host_embedding_bytes_), codebooks included
+    host_draft_bytes_ = host_embedding_bytes_ - pinned_before;
+    if (host) {
+        basalt::log::info("basalt museglimmer", "drafter: DFlash 2 EXL3, %d layers, blocks of %d, %.2f GiB on the card + %.2f GiB in mapped pinned RAM",
+                          d.layers, d.block, (double) w->bytes / (double) (1ull << 30), (double) host_draft_bytes_ / (double) (1ull << 30));
+    } else if (w->has_stq) {
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card (%s)",
                           d.layers, d.block, (double) w->bytes / (double) (1ull << 30),
                           w->has_nvfp4 ? "STQ_PAIR1 + NVFP4" : "STQ_PAIR1");

@@ -389,12 +389,17 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
             add("dflash.selector.pred", kTypeBF16, book, {256, 512});
             add("dflash.selector.succ", kTypeBF16, book, {256, 512});
             add("dflash.fc.0.weight", kTypeNvfp4Planes, 4096, {64, 64});
+            add("dflash.selector.hidden.weight", kTypeBF16, 256ull * 512 * 2, {512, 256});
+            add("dflash.blk.0.attn_conv.weight", kTypeBF16, 128ull * 512 * 2, {512, 128});
+            add("dflash.norm.weight", kTypeBF16, 1024, {512});   // a norm: fp32 on the card either way
             const uint64_t nv_card = drafter_card_bytes(pd);
-            check(drafter_host_codebook_bytes(pd) == 0, "an NVFP4 drafter keeps its codebooks on the card");
+            check(drafter_host_codebook_bytes(pd) == 0 && drafter_host_bytes(pd) == 0, "an NVFP4 drafter keeps everything on the card");
             add("dflash.fc.0.weight", 228 + 6, 4096, {64, 64});   // EXL3 3 bpw
             check(drafter_host_codebook_bytes(pd) == 2 * book, "an EXL3 drafter maps both codebooks");
-            check(drafter_card_bytes(pd) == nv_card - 2 * basalt::core::cuda_malloc_bytes(book),
-                  "an EXL3 drafter's card bytes leave the codebooks out");
+            check(drafter_host_bytes(pd) == 2 * book + 4096 + 256ull * 512 * 2 + 128ull * 512 * 2,
+                  "an EXL3 drafter maps its EXL3 blobs, codebooks and BF16 projections");
+            check(drafter_card_bytes(pd) == basalt::core::cuda_malloc_bytes(2048), "an EXL3 drafter keeps only its norms on the card");
+            check(nv_card > drafter_card_bytes(pd), "the NVFP4 drafter's card bytes count its matrices");
         }
 
         if (host) {

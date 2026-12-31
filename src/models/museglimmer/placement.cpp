@@ -151,7 +151,7 @@ uint64_t drafter_card_bytes(const Pack& pack) {
     for (const auto& [name, t] : pack.tensors) {
         if (!name.starts_with("dflash.")) continue;
         if (packed && slab.offsets.contains(name)) continue;
-        if (host_books && (name == "dflash.selector.pred" || name == "dflash.selector.succ")) continue;   // mapped host RAM
+        if (host_books && drafter_tensor_on_host(pack, name, t)) continue;   // mapped host RAM
         n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     }
     return n;
@@ -302,6 +302,10 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         }
     }
     std::optional<uint64_t> embd_pinnable = host_pinnable;
+    if (drafter && embd_pinnable.has_value()) {   // an EXL3 drafter's mapped matrices and codebooks pin beside it (load_drafter)
+        const uint64_t draft_host_b = drafter_host_bytes(pack);
+        *embd_pinnable = *embd_pinnable > draft_host_b ? *embd_pinnable - draft_host_b : 0;
+    }
     if (kv_host_vmm && embd_pinnable.has_value()) {
         const uint64_t kv_host_b = n_sess * conv_host_bytes(g, want, kv);
         *embd_pinnable = *embd_pinnable > kv_host_b ? *embd_pinnable - kv_host_b : 0;

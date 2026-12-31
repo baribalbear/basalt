@@ -366,7 +366,8 @@ private:
     const uint8_t* matrix_data(const TensorRef& t, core::LoadPlan& reads, int file, bool host, std::string& err, void* dst = nullptr);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
              bool host = false);
-    bool exl3_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Exl3Mat& m, std::string& err);
+    bool exl3_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Exl3Mat& m, std::string& err,
+                  bool host = false);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
                  bool host, void* dst = nullptr);
@@ -384,7 +385,8 @@ private:
     bool stq_tensor_into_dev(const std::string& tensor_name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                              void* dev_dst, uint64_t dst_cap, StqMat& stq, std::string& err);
     bool bf16_or_stq(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
-                     uint8_t* slab_base, const DraftSlab* slab, const uint16_t*& bf16, StqMat& stq, std::string& err);
+                     uint8_t* slab_base, const DraftSlab* slab, const uint16_t*& bf16, StqMat& stq, std::string& err,
+                     bool host = false);
     void* device_buf(uint64_t bytes);
     void release_dev_from(size_t mark);
     void* host_mapped_buf(uint64_t bytes, void*& dev_ptr);
@@ -534,6 +536,12 @@ uint64_t drafter_card_bytes(const Pack& pack);
 /// The EXL3 drafter's selector codebooks (BF16 [vocab][rank] each), which load into mapped pinned host RAM: the candidate
 /// kernels gather a few rows per draft, as Ember serves them. 0 for an NVFP4 or STQ_PAIR1 drafter, whose codebooks stay on the card.
 uint64_t drafter_host_codebook_bytes(const Pack& pack);
+/// Whether a tensor of the drafter loads into mapped pinned host RAM: an EXL3 drafter's projections (its EXL3 blobs, the BF16
+/// selector and convolution kernel projections) and its codebooks. Its norms and bases (fp32 on the card), and every tensor of
+/// an NVFP4 or STQ_PAIR1 drafter, stay on the card. The decode window reads the mapped ones through their device aliases.
+bool drafter_tensor_on_host(const Pack& pack, const std::string& name, const TensorRef& t);
+/// The bytes of drafter_tensor_on_host's tensors: what a drafter adds to the pinned RAM (0 for a drafter wholly on the card).
+uint64_t drafter_host_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
 /// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);
