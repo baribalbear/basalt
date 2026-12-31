@@ -41,7 +41,10 @@ double mul1_ref(uint16_t state) {
     double bytesum = (p & 0xFFu) + ((p >> 8) & 0xFFu) + ((p >> 16) & 0xFFu) + ((p >> 24) & 0xFFu);
     double kinv = (double) __half2float(__ushort_as_half(0x1EEE));
     double kbias = (double) __half2float(__ushort_as_half(0xC931));
-    return (1024.0 + bytesum) * kinv + kbias;
+    // exllamav3's codebook is fp16: one fp16 fma. The float product and sum are exact here (22 + 11 bits), so a
+    // single rounding to fp16 gives the same value as the kernel's __hfma2.
+    const float exact = (float) ((1024.0 + bytesum) * kinv + kbias);
+    return (double) __half2float(__float2half(exact));
 }
 
 int step_end(int k2, int t) {
@@ -55,7 +58,7 @@ uint16_t state_ref(const uint32_t* w, int k2, int t) {
     const int hi = (e - 1) / 32;
     const int sh = (hi + 1) * 32 - e;
     uint32_t v = w[hi] >> sh;
-    if (sh > 16) v |= w[(hi - 1) % (4 * k2)] << (32 - sh);
+    if (sh > 16) v |= w[(hi - 1 + 4 * k2) % (4 * k2)] << (32 - sh);   // tail-biting: exl3.py's (hi - 1) % nw
     return (uint16_t) v;
 }
 
@@ -148,6 +151,7 @@ void run_case(int64_t K, int64_t rows, int k2, int T, uint32_t seed) {
     std::vector<float> got((size_t) T * rows);
     need(cudaMemcpy(got.data(), d_y, got.size() * 4, cudaMemcpyDeviceToHost), "d2h y");
     const auto want = reference(trellis, suh, svh, K, rows, k2, x, T);
+    // the kernel rounds the rotated activations to fp16 (as exllamav3 does): ~3e-4 of max_ref is expected
     double max_err = 0, max_ref = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         max_err = std::max(max_err, std::abs((double) got[i] - want[i]));
@@ -200,6 +204,8 @@ int main() {
     run_case(256, 256, 8, 1, 42);
     run_case(128, 256, 3, 4, 99);
     run_case(1536, 1536, 12, 16, 31337);   // the vision tower's q/k/v/out dims at 6.0 bpw
+    run_case(1024, 256, 16, 9, 7);         // 8 bpw: two-word tile loads, a part-filled token block
+    run_case(2048, 384, 5, 1, 11);         // 2.5 bpw, single-token decode, K split over all 8 warps
     if (failures) std::printf("FAIL: %d case(s)\n", failures);
     return failures ? 1 : 0;
 }
