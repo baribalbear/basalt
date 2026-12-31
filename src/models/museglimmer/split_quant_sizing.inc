@@ -365,12 +365,36 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
             const auto roomy = place(ask.cards[0].total, te.bytes);
             const uint64_t one_conv = roomy.workspace + roomy.reserve + roomy.conv;
             const auto fit = place(all + one_conv, te.bytes);
-            check(!fit.map_embd_host && fit.gpu_weights == all, "EXL3 keeps the BF16 embedding on the card at exact fit");
+            check(fit.map_embd_host && fit.host_embedding == te.bytes && fit.gpu_weights == all - embd_vram,
+                  "EXL3 maps the BF16 embedding even where it would fit on the card");
+            check(roomy.map_embd_host && roomy.gpu_weights == all - embd_vram, "EXL3 maps the BF16 embedding on a roomy card");
             const auto tight = place(all + one_conv - 1, te.bytes);
             check(tight.map_embd_host && tight.host_embedding == te.bytes && tight.gpu_weights == all - embd_vram,
                   "EXL3 maps the BF16 embedding on a tight card");
             const auto limited = place(all + one_conv - 1, te.bytes - 1);
             check(!limited.map_embd_host && limited.gpu_weights == all, "EXL3 keeps the BF16 embedding below the pin budget");
+
+            // The EXL3 drafter's selector codebooks size as mapped host bytes, not card bytes; an NVFP4 drafter's stay on the card.
+            Pack pd;
+            pd.geo = px.geo;
+            const auto add = [&](const std::string& name, int type, uint64_t bytes, std::vector<uint64_t> shape) {
+                TensorRef t;
+                t.name = name;
+                t.type = type;
+                t.bytes = bytes;
+                t.shape = std::move(shape);
+                pd.tensors[name] = t;
+            };
+            const uint64_t book = 512ull * 256 * 2;
+            add("dflash.selector.pred", kTypeBF16, book, {256, 512});
+            add("dflash.selector.succ", kTypeBF16, book, {256, 512});
+            add("dflash.fc.0.weight", kTypeNvfp4Planes, 4096, {64, 64});
+            const uint64_t nv_card = drafter_card_bytes(pd);
+            check(drafter_host_codebook_bytes(pd) == 0, "an NVFP4 drafter keeps its codebooks on the card");
+            add("dflash.fc.0.weight", 228 + 6, 4096, {64, 64});   // EXL3 3 bpw
+            check(drafter_host_codebook_bytes(pd) == 2 * book, "an EXL3 drafter maps both codebooks");
+            check(drafter_card_bytes(pd) == nv_card - 2 * basalt::core::cuda_malloc_bytes(book),
+                  "an EXL3 drafter's card bytes leave the codebooks out");
         }
 
         if (host) {

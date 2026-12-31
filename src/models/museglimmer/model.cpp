@@ -865,10 +865,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const std::string kv_note =
         kv_host_vmm_ ? " (" + std::to_string(spilled) + " of " + std::to_string(globals) + " global layers in host NUMA VMM)" : std::string();
     if (const auto pinned = host_embedding_bytes_ + host_selector_bytes_) {
-        const char* mapped = !host_selector_bytes_ ? "token_embd" : host_embedding_bytes_ ? "token_embd and selectors" : "selectors";
+        const bool books = host_draft_bytes_ + host_selector_bytes_ > 0, embd = host_embedding_bytes_ > host_draft_bytes_;
+        const char* mapped = !books ? "token_embd" : embd ? "token_embd + drafter codebooks" : "drafter codebooks";
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (%s mapped); context %lld x %llu sessions, %s KV%s",
                           (double) weight_bytes_ / (double) kGiB, fmt, (double) pinned / (double) kGiB, mapped,
                           (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
+    } else
     } else
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV%s",
                           (double) weight_bytes_ / (double) kGiB, fmt, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
@@ -998,6 +1000,16 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
     const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.stq_trunk(), stage_cells, pack.mx8, 0, split,
                                             pack.stq_drafter(), pack.drafter_blas);
     return region > lent ? region - lent : 0;
+}
+
+uint64_t drafter_host_codebook_bytes(const Pack& pack) {
+    const TensorRef* fc0 = pack.find("dflash.fc.0.weight");
+    int k2 = 0;
+    if (!fc0 || !exl3_type(fc0->type, k2)) return 0;   // drafter_load.cpp's w->exl3 test
+    uint64_t n = 0;
+    for (const char* name : {"dflash.selector.pred", "dflash.selector.succ"})
+        if (const TensorRef* t = pack.find(name)) n += t->bytes;
+    return n;
 }
 
 }  // namespace basalt::models::museglimmer

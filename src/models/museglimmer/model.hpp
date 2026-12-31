@@ -378,7 +378,8 @@ private:
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err, bool map_selectors_host = false);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
-    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err,
+                                   bool host = false);
     const uint16_t* bf16_as_stored_pinned(const std::string& name, int64_t rows, int64_t cols, std::string& err);
     bool stq_tensor_into_dev(const std::string& tensor_name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                              void* dev_dst, uint64_t dst_cap, StqMat& stq, std::string& err);
@@ -407,6 +408,7 @@ private:
     std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
     uint64_t host_selector_bytes_ = 0;
+    uint64_t host_draft_bytes_ = 0;   ///< of host_embedding_bytes_: the EXL3 drafter's selector codebooks, mapped
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     Exl3Mat head_exl3_;                    ///< the output head, when the pack is EXL3 (head_ stays empty)
@@ -529,6 +531,9 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
 int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
+/// The EXL3 drafter's selector codebooks (BF16 [vocab][rank] each), which load into mapped pinned host RAM: the candidate
+/// kernels gather a few rows per draft, as Ember serves them. 0 for an NVFP4 or STQ_PAIR1 drafter, whose codebooks stay on the card.
+uint64_t drafter_host_codebook_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
 /// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);

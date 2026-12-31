@@ -147,9 +147,11 @@ uint64_t drafter_card_bytes(const Pack& pack) {
     DraftSlab slab;
     const bool packed = make_draft_slab(pack, slab);
     if (packed) n += core::cuda_malloc_bytes(slab.slab_bytes);
+    const bool host_books = drafter_host_codebook_bytes(pack) > 0;
     for (const auto& [name, t] : pack.tensors) {
         if (!name.starts_with("dflash.")) continue;
         if (packed && slab.offsets.contains(name)) continue;
+        if (host_books && (name == "dflash.selector.pred" || name == "dflash.selector.succ")) continue;   // mapped host RAM
         n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     }
     return n;
@@ -225,12 +227,17 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     const auto is_tight = [&] {
         return vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
     };
-    if (is_tight()) {
-        const TensorRef* te = pack.find("token_embd.weight");
-        if (te && (te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes) || (pack.has_exl3 && te->type == kTypeBF16)))
-            out.try_map_embedding(*te, host_pinnable);
+    const TensorRef* te = pack.find("token_embd.weight");
+    if (te && pack.has_exl3 && te->type == kTypeBF16) {
+        // The EXL3 pack's BF16 table (2.5 GiB for Muse Glimmer) is read one row per token, so like Ember it lives in mapped
+        // pinned host RAM whenever the pin budget holds it, tight card or not: the card keeps those bytes for KV and the
+        // prompt chunk. The kernels read the same bytes through the device alias.
+        out.try_map_embedding(*te, host_pinnable);
+    } else if (is_tight() && te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) {
+        out.try_map_embedding(*te, host_pinnable);
     }
-    if (draft && pack.geo.draft.layers > 0 && is_tight()) out.try_map_draft_selectors(pack, host_pinnable);
+    if (draft && pack.geo.draft.layers > 0 && drafter_host_codebook_bytes(pack) == 0 && is_tight())
+        out.try_map_draft_selectors(pack, host_pinnable);   // an EXL3 drafter's are mapped already
     return out;
 }
 

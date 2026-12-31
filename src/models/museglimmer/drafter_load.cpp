@@ -1,7 +1,8 @@
 // src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
 // the release stores them and any STQ_PAIR1 projections in one slab (or EXL3 mul1 blobs in the exl3 section), the
 // convolutions' kernel projections and selector hidden projection BF16 or STQ_PAIR1, the selector codebooks BF16 as
-// stored, and the norms' and base kernels' BF16 values as fp32 (exact).
+// stored (an EXL3 drafter's in mapped pinned host RAM, as Ember keeps them; an NVFP4 drafter's there only on a tight card),
+// and the norms' and base kernels' BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -38,12 +39,17 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
 }
 
 const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
-                                                 std::string& err) {
+                                                 std::string& err, bool host) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * cols * 2 || t->shape.size() != 2 || (int64_t) t->shape[0] != cols ||
         (int64_t) t->shape[1] != rows) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
         return nullptr;
+    }
+    if (host) {   // mapped pinned host RAM; the kernels read its device alias (matrix_data counts it in host_embedding_bytes_)
+        const uint8_t* m = matrix_data(*t, reads, file, true, err);
+        if (m) host_draft_bytes_ += t->bytes;
+        return reinterpret_cast<const uint16_t*>(m);
     }
     void* p = device_buf(t->bytes);
     if (!p) {
@@ -182,8 +188,11 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
         !bf16_or_stq("dflash.selector.hidden.weight", d.rank, E, reads, file, slab_base, has_slab ? &slab : nullptr,
                      w->sel_h, w->stq_sel_h, err) ||
-        !(w->pred = load_selector("dflash.selector.pred", g.n_vocab, d.rank)) ||
-        !(w->succ = load_selector("dflash.selector.succ", g.n_vocab, d.rank)))
+        // an EXL3 drafter's codebooks go to mapped host RAM like Ember's (drafter_host_codebook_bytes): rows gathered per draft
+        !(w->pred = w->exl3 ? bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err, true)
+                            : load_selector("dflash.selector.pred", g.n_vocab, d.rank)) ||
+        !(w->succ = w->exl3 ? bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err, true)
+                            : load_selector("dflash.selector.succ", g.n_vocab, d.rank)))
         return false;
     if (w->stq_sel_h.blob) w->has_stq = true;
     w->layers.assign((size_t) d.layers, DraftLayer{});
