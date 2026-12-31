@@ -151,7 +151,7 @@ void run_case(int64_t K, int64_t rows, int k2, int T, uint32_t seed) {
     std::vector<float> got((size_t) T * rows);
     need(cudaMemcpy(got.data(), d_y, got.size() * 4, cudaMemcpyDeviceToHost), "d2h y");
     const auto want = reference(trellis, suh, svh, K, rows, k2, x, T);
-    // the kernel rounds the rotated activations to fp16 (as exllamav3 does): ~3e-4 of max_ref is expected
+    // the kernel feeds the rotated activations as an fp16 hi/lo pair: only fp32 summation error is left (1e-5 of max_ref)
     double max_err = 0, max_ref = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         max_err = std::max(max_err, std::abs((double) got[i] - want[i]));
@@ -160,7 +160,7 @@ void run_case(int64_t K, int64_t rows, int k2, int T, uint32_t seed) {
     char what[128];
     std::snprintf(what, sizeof what, "K=%lld rows=%lld k2=%d T=%d max_err=%.3g max_ref=%.3g", (long long) K,
                   (long long) rows, k2, T, max_err, max_ref);
-    check(max_err <= 1e-3 * std::max(1.0, max_ref), what);
+    check(max_err <= 1e-5 * max_ref, what);
     // the BF16-input path (the text and vision paths feed bf16 rows): x rounded to BF16, round-to-nearest-even
     std::vector<uint16_t> xb(x.size());
     std::vector<float> xb_f(x.size());
@@ -187,7 +187,7 @@ void run_case(int64_t K, int64_t rows, int k2, int T, uint32_t seed) {
     }
     std::snprintf(what, sizeof what, "bf16 K=%lld rows=%lld k2=%d T=%d max_err=%.3g max_ref=%.3g", (long long) K,
                   (long long) rows, k2, T, max_err, max_ref);
-    check(max_err <= 1e-3 * std::max(1.0, max_ref), what);
+    check(max_err <= 1e-5 * max_ref, what);
     cudaFree(d_xb);
     cudaFree(d_t);
     cudaFree(d_suh);

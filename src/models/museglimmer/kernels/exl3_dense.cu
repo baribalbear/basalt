@@ -3,7 +3,7 @@
 //
 // Shape (after Ember's gl_exl3_tiles): one 256-thread block per 16-column tile and 8 tokens; its 8 warps split K
 // in 128-wide input blocks and are summed in a fixed order, so results do not depend on timing. Per warp:
-//   - each 128-wide input block is rotated once (x * suh, warp Hadamard, fp16) into the warp's shared rows;
+//   - each 128-wide input block is rotated once (x * suh, warp Hadamard, fp16 hi + lo planes) into the warp's shared rows;
 //   - trellis tiles are loaded coalesced a pair ahead in registers, parked in per-warp shared memory, and every
 //     lane decodes the 8 states of its mma.m16n8k16 A fragment from one bit window (Ember's Q4wWindow): the
 //     checkpoint's tile permutation is the tensor-core fragment order, lane l owns steps 8l..8l+7;
@@ -118,23 +118,33 @@ __device__ __forceinline__ void warp_hadamard_128(float (&v)[4]) {
     for (int i = 0; i < 4; ++i) v[i] *= inv_sqrt128;
 }
 
+// The rotated activations go to the tensor cores as an fp16 hi/lo pair (v = hi + lo / 2048, error at most
+// 2^-23 |v|, the order of fp32's own rounding), so only fp32 summation error is left. The lo plane is scaled by 2^11
+// so it stays out of fp16 subnormals and gets its own accumulators. Shared memory is 38.5 KiB a block (xs + xs_lo +
+// ws): 2 blocks of 256 threads per SM on sm_120's 100 KiB, hence min-blocks 2 (4 would cap registers at 64 for an
+// occupancy the shared memory cannot reach).
+constexpr float kLoScale = 2048.0f, kLoInv = 1.0f / 2048.0f;
+
 template <int K2>
-__global__ __launch_bounds__(256, 4) void exl3_mma_kernel(const uint32_t* __restrict__ trellis,
+__global__ __launch_bounds__(256, 2) void exl3_mma_kernel(const uint32_t* __restrict__ trellis,
                                                           const uint16_t* __restrict__ suh, int64_t rows, int64_t K,
                                                           const void* __restrict__ x, bool x_bf16,
                                                           float* __restrict__ y, int64_t ld_y, int T) {
     using Win = Exl3Win<K2>;
     constexpr int W = Win::W;
-    __shared__ __align__(16) __half xs[kWarps][kTok][kXPad];   // rotated activations of the current input block
-    __shared__ __align__(16) uint32_t ws[kWarps][2][64];       // the parked tile pair
+    __shared__ __align__(16) __half xs[kWarps][kTok][kXPad];      // rotated activations of the current input block, hi
+    __shared__ __align__(16) __half xs_lo[kWarps][kTok][kXPad];   // lo: (v - hi) * 2048
+    __shared__ __align__(16) uint32_t ws[kWarps][2][64];          // the parked tile pair
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2, tid4 = lane & 3;
     const int64_t tn = blockIdx.x, nt_count = rows / 16;
     const int tok0 = blockIdx.y * kTok, ntok = min(kTok, T - tok0);
     const int nkb = (int) (K / 128);
     const int kb0 = (int) ((int64_t) nkb * warp / kWarps), kb1 = (int) ((int64_t) nkb * (warp + 1) / kWarps);
     __half (*xw)[kXPad] = xs[warp];
+    __half (*xlw)[kXPad] = xs_lo[warp];
     uint32_t (*wsw)[64] = ws[warp];
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;   // lo-plane partials, scaled by 2048
 
     if (kb0 < kb1) {
         const Win win(lane);
@@ -180,7 +190,11 @@ __global__ __launch_bounds__(256, 4) void exl3_mma_kernel(const uint32_t* __rest
                     }
                     warp_hadamard_128(v);
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) xw[tt][lane * 4 + i] = __float2half_rn(v[i]);
+                    for (int i = 0; i < 4; ++i) {
+                        const __half h = __float2half_rn(v[i]);
+                        xw[tt][lane * 4 + i] = h;
+                        xlw[tt][lane * 4 + i] = __float2half_rn((v[i] - __half2float(h)) * kLoScale);   // exact difference
+                    }
                 }
             }
             // park the current pair, then fetch the next one while this one is decoded
@@ -202,12 +216,15 @@ __global__ __launch_bounds__(256, 4) void exl3_mma_kernel(const uint32_t* __rest
                 uint32_t a0, a1, a2, a3;
                 win.decode(wsw[t], a0, a1, a2, a3);
                 const int kk = ((2 * p + t) & 7) * 16 + tid4 * 2;
-                uint32_t b0 = 0u, b1 = 0u;
+                uint32_t b0 = 0u, b1 = 0u, l0 = 0u, l1 = 0u;
                 if (group < ntok) {
                     b0 = *reinterpret_cast<const uint32_t*>(&xw[group][kk]);
                     b1 = *reinterpret_cast<const uint32_t*>(&xw[group][kk + 8]);
+                    l0 = *reinterpret_cast<const uint32_t*>(&xlw[group][kk]);
+                    l1 = *reinterpret_cast<const uint32_t*>(&xlw[group][kk + 8]);
                 }
                 mma_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+                mma_f16(e0, e1, e2, e3, a0, a1, a2, a3, l0, l1);   // same decoded A fragment
             }
             __syncwarp();
             cur[0] = nxt[0];
@@ -216,6 +233,10 @@ __global__ __launch_bounds__(256, 4) void exl3_mma_kernel(const uint32_t* __rest
     }
 
     // fixed-order sum of the 8 warps' partials (d0: column g, token 2t; d1: g, 2t + 1; d2: g + 8, 2t; d3: g + 8, 2t + 1)
+    d0 = fmaf(e0, kLoInv, d0);   // exact scaling by a power of two
+    d1 = fmaf(e1, kLoInv, d1);
+    d2 = fmaf(e2, kLoInv, d2);
+    d3 = fmaf(e3, kLoInv, d3);
     __syncthreads();
     float* red = reinterpret_cast<float*>(&xs[0][0][0]);   // [kWarps][32][4], 4 KiB of the 17 KiB
     red[(warp * 32 + lane) * 4 + 0] = d0;
