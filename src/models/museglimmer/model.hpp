@@ -51,7 +51,9 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.mx8) return kRows;   // an 8-bit pack keeps the block width
+    // an 8-bit pack or an EXL3 pack keeps the block width (EXL3: 64 rows quadruple the logits, the head's rows and the
+    // products' workspace, ~0.7 GiB a 16 GB card lacks at --spec 16; Ember verifies 16 rows too)
+    if (!lone || pack.mx8 || pack.has_exl3) return kRows;
     if (pack.stq_trunk() && !split) return 2 * kRows;
     return kLookupRows;
 }
