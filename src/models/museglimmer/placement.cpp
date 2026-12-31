@@ -257,6 +257,10 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         }
     }
     std::optional<uint64_t> embd_pinnable = host_pinnable;
+    if (drafter && embd_pinnable.has_value()) {   // an EXL3 drafter's mapped matrices and codebooks pin beside it (load_drafter)
+        const uint64_t draft_host_b = drafter_host_bytes(pack);
+        *embd_pinnable = *embd_pinnable > draft_host_b ? *embd_pinnable - draft_host_b : 0;
+    }
     if (kv_host_vmm && embd_pinnable.has_value()) {
         const uint64_t kv_host_b = n_sess * conv_host_bytes(g, want, kv);
         *embd_pinnable = *embd_pinnable > kv_host_b ? *embd_pinnable - kv_host_b : 0;

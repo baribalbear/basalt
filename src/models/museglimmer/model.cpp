@@ -250,7 +250,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
 }
 
 bool MuseGlimmerModel::exl3_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
-                                Exl3Mat& m, std::string& err) {
+                                Exl3Mat& m, std::string& err, bool host) {
     const TensorRef* t = pack_.find(name + ".weight");
     if (!t || !exl3_type(t->type, m.k2) || t->section != "exl3" || t->bytes != exl3_blob_bytes(rows, K, m.k2) ||
         t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
@@ -258,23 +258,13 @@ bool MuseGlimmerModel::exl3_mat(const std::string& name, int64_t rows, int64_t K
                                       "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
-    if (!p) {
-        err = "out of device memory loading " + name;
-        return false;
-    }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.dev = p;
-    it.device = load_dev_;
-    reads.add(it);
-    m.blob = static_cast<uint8_t*>(p);
+    // on the card, or (host) in mapped pinned RAM that the kernels read through its device alias; matrix_data counts either
+    const uint8_t* p = matrix_data(*t, reads, file, host, err);
+    if (!p) return false;
+    m.blob = const_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
     m.bytes = t->bytes;
-    weight_bytes_ += t->bytes;
     return true;
 }
 
@@ -598,7 +588,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           (double) vis_.weights_bytes() / (double) kGiB, vis_.weights_pinned() ? "page-locked" : "pageable",
                           (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.stq_trunk(), stage_cells, pack_.mx8, 0, cut_.split(),
+                          (double) PromptPath::bytes(g, has_drafter() && !pack_.has_exl3, pack_.stq_trunk(), stage_cells, pack_.mx8, 0, cut_.split(),
                                                      pack_.stq_drafter(), pack_.drafter_blas) /
                               (double) kGiB);
     }
@@ -824,8 +814,25 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 advice = "no context fits: even 1,024 needs " + std::to_string(min_conv >> 20) + " MiB" +
                          (has_drafter() ? "; try --spec 0 (no drafter) or a larger card" : "; use a larger card");
         }
+        // what the need is made of, and the drafter's part of each (the same sums with the drafter left out)
+        const auto mib = [](uint64_t b) { return std::to_string(b >> 20); };
+        const bool dr = has_drafter();
+        const int rows = verify_rows();
+        const auto scratch = [&](bool d) {
+            return shared_bytes(g, want, kv_, (int) n_sess, d, pack_.stq_trunk(), pack_.mx8, rows, kv_host_vmm_, alloc_slots, false, false,
+                                pack_.stq_drafter(), pack_.drafter_blas);
+        };
+        const uint64_t sh = scratch(dr), sh0 = dr ? scratch(false) : sh;
+        const uint64_t fixed = pool_fixed_bytes(g, dr, rows), fixed0 = pool_fixed_bytes(g, false, rows);
+        const uint64_t conv = conv_bytes(g, want, kv_, dr, rows, kv_host_vmm_);
+        std::string items = " (scratch " + mib(sh) + (dr ? ", the drafter's " + mib(sh > sh0 ? sh - sh0 : 0) : std::string()) +
+                            "; pool logits" + (dr ? " + drafter rings " + mib(fixed) + ", the rings " + mib(fixed - fixed0) : " " + mib(fixed)) +
+                            "; KV cells " + mib(conv - fixed) + "; vision " + mib(vision_extra) + "; spare " + mib(spare) +
+                            "; session " + mib(kSessionOwn) + "; " + std::to_string(rows) + " verify rows";
+        if (draft_) items += "; drafter weights already on the card " + mib(draft_->bytes) + ", mapped " + mib(host_draft_bytes_);
+        items += ")";
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
-                                                            " MiB, " + std::to_string(free_b >> 20) + " MiB available; " + advice)};
+                                                            " MiB" + items + ", " + std::to_string(free_b >> 20) + " MiB available; " + advice)};
     }
     ctx_ = want;
     floor_extras_ = {0};
@@ -844,11 +851,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const std::string kv_note =
         kv_host_vmm_ ? " (" + std::to_string(spilled) + " of " + std::to_string(globals) + " global layers in host NUMA VMM)" : std::string();
     if (host_embedding_bytes_ > 0)
-        basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (%s mapped); context %lld x %llu sessions, %s KV%s",
+        basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (token_embd %.2f + drafter %.2f mapped); context %lld x %llu sessions, %s KV%s",
                           (double) weight_bytes_ / (double) kGiB, fmt, (double) host_embedding_bytes_ / (double) kGiB,
-                          host_draft_bytes_ == 0 ? "token_embd"
-                          : host_draft_bytes_ == host_embedding_bytes_ ? "drafter codebooks"
-                                                                       : "token_embd + drafter codebooks",
+                          (double) (host_embedding_bytes_ - host_draft_bytes_) / (double) kGiB, (double) host_draft_bytes_ / (double) kGiB,
                           (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
     else
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV%s",
@@ -976,7 +981,7 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
     const uint64_t region = vision::region_bytes(vg);
-    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.stq_trunk(), stage_cells, pack.mx8, 0, split,
+    const uint64_t lent = PromptPath::bytes(pack.geo, drafter && !pack.has_exl3, pack.stq_trunk(), stage_cells, pack.mx8, 0, split,
                                             pack.stq_drafter(), pack.drafter_blas);
     return region > lent ? region - lent : 0;
 }
@@ -1042,7 +1047,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
-    p.host.pinned = pl.host_embedding + (req.draft && pack.geo.draft.layers > 0 ? drafter_host_codebook_bytes(pack) : 0);
+    p.host.pinned = pl.host_embedding + (req.draft && pack.geo.draft.layers > 0 ? drafter_host_bytes(pack) : 0);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
         kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
@@ -1112,7 +1117,7 @@ uint64_t drafter_card_bytes(const Pack& pack) {
         if (!name.starts_with("dflash.")) continue;
         int rate_n = 0;
         if (packed && stq_pair_type(t.type, rate_n)) continue;
-        if (host_books && (name == "dflash.selector.pred" || name == "dflash.selector.succ")) continue;   // mapped host RAM
+        if (host_books && drafter_tensor_on_host(pack, name, t)) continue;   // mapped host RAM
         n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     }
     return n;
@@ -1125,6 +1130,23 @@ uint64_t drafter_host_codebook_bytes(const Pack& pack) {
     uint64_t n = 0;
     for (const char* name : {"dflash.selector.pred", "dflash.selector.succ"})
         if (const TensorRef* t = pack.find(name)) n += t->bytes;
+    return n;
+}
+
+bool drafter_tensor_on_host(const Pack& pack, const std::string& name, const TensorRef& t) {
+    if (!name.starts_with("dflash.") || drafter_host_codebook_bytes(pack) == 0) return false;   // not an EXL3 drafter
+    int k2 = 0;
+    if (exl3_type(t.type, k2)) return true;   // fc and the layers' projections (drafter_load.cpp: exl3_mat, host)
+    // the BF16 matrices that load as stored: the codebooks, the selector's and the convolutions' kernel projections
+    return t.type == kTypeBF16 && (name == "dflash.selector.pred" || name == "dflash.selector.succ" ||
+                                   name == "dflash.selector.hidden.weight" || name.ends_with(".attn_conv.weight") ||
+                                   name.ends_with(".ffn_conv.weight"));
+}
+
+uint64_t drafter_host_bytes(const Pack& pack) {
+    uint64_t n = 0;
+    for (const auto& [name, t] : pack.tensors)
+        if (drafter_tensor_on_host(pack, name, t)) n += t.bytes;
     return n;
 }
 
