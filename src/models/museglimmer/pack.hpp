@@ -95,6 +95,9 @@ struct Pack {
     bool has_stq_drafter = false;    ///< at least one STQ_PAIR1 tensor under `dflash.*`
     bool drafter_blas = true;        ///< whether any drafter prompt context projection (fc, k, v) needs NVFP4/cuBLAS
     bool has_exl3 = false;           ///< at least one EXL3 mul1 tensor in the `exl3` section
+    /// An EXL3 drafter's projections (blobs, BF16 selector and convolution kernel projections) load on the card rather than
+    /// in mapped pinned RAM; its codebooks stay mapped either way. Set per start by place_exl3_drafter (placement.cpp).
+    bool exl3_drafter_card = false;
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
 
     /// Whether the text trunk holds STQ_PAIR1 tensors (also true when a synthetic pack sets `has_stq` directly).

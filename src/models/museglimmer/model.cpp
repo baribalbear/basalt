@@ -479,6 +479,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                               cudaGetErrorString(mem_err));
         }
         host_pinnable = platform::known_pinnable_memory();
+        // before the placement: the drafter's card bytes and pinned bytes follow where its projections go
+        draft_place_ = place_exl3_drafter(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable,
+                                          adapter_cost.dense, kv_auto);
         placement =
             kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
                     : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
@@ -832,7 +835,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                             "; pool logits" + (dr ? " + drafter rings " + mib(fixed) + ", the rings " + mib(fixed - fixed0) : " " + mib(fixed)) +
                             "; KV cells " + mib(conv - fixed) + "; vision " + mib(vision_extra) + "; spare " + mib(spare) +
                             "; session " + mib(kSessionOwn) + "; " + std::to_string(rows) + " verify rows";
-        if (draft_) items += "; drafter weights already on the card " + mib(draft_->bytes) + ", mapped " + mib(host_draft_bytes_);
+        if (draft_) items += "; drafter weights already on the card " + mib(draft_->bytes) + ", mapped " + mib(host_draft_bytes_) +
+                             (*draft_place_ ? std::string(", EXL3 drafter ") + draft_place_ : std::string());
         items += ")";
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
                                                             " MiB" + items + ", " + std::to_string(free_b >> 20) + " MiB available; " + advice)};
@@ -853,14 +857,18 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           globals - spilled, globals, spilled);
     const std::string kv_note =
         kv_host_vmm_ ? " (" + std::to_string(spilled) + " of " + std::to_string(globals) + " global layers in host NUMA VMM)" : std::string();
+    const std::string place_note =
+        draft_ && *draft_place_ ? "; EXL3 drafter " + std::string(draft_place_) + " (" + std::to_string(draft_->bytes >> 20) + " MiB on card)"
+                                : std::string();
     if (host_embedding_bytes_ > 0)
-        basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (token_embd %.2f + drafter %.2f mapped); context %lld x %llu sessions, %s KV%s",
+        basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (token_embd %.2f + drafter %.2f mapped%s); context %lld x %llu sessions, %s KV%s",
                           (double) weight_bytes_ / (double) kGiB, fmt, (double) host_embedding_bytes_ / (double) kGiB,
                           (double) (host_embedding_bytes_ - host_draft_bytes_) / (double) kGiB, (double) host_draft_bytes_ / (double) kGiB,
-                          (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
+                          place_note.c_str(), (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
     else
-        basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV%s",
-                          (double) weight_bytes_ / (double) kGiB, fmt, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
+        basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head%s); context %lld x %llu sessions, %s KV%s",
+                          (double) weight_bytes_ / (double) kGiB, fmt, place_note.c_str(), (long long) ctx_, (unsigned long long) n_sess,
+                          kv_name(kv_), kv_note.c_str());
     return {};
 }
 
@@ -1037,6 +1045,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         ask.host_pinnable.has_value()
             ? ask.host_pinnable
             : (ask.host_available > 0 ? std::optional<uint64_t>{ask.host_available} : std::nullopt);
+    (void) place_exl3_drafter(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense, kv_auto);   // as plan() places it
     if (kv_auto) {   // plan()'s chunk, beside the weights without the token table where the RAM can hold it
         SingleCardPlacement lean = plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense);
         if (const TensorRef* t = pack.find("token_embd.weight")) lean.try_map_embedding(*t, host_pinnable);
@@ -1138,6 +1147,8 @@ uint64_t drafter_host_codebook_bytes(const Pack& pack) {
 
 bool drafter_tensor_on_host(const Pack& pack, const std::string& name, const TensorRef& t) {
     if (!name.starts_with("dflash.") || drafter_host_codebook_bytes(pack) == 0) return false;   // not an EXL3 drafter
+    if (pack.exl3_drafter_card)   // projections on the card (place_exl3_drafter): only the codebooks stay mapped, as in Ember
+        return t.type == kTypeBF16 && (name == "dflash.selector.pred" || name == "dflash.selector.succ");
     int k2 = 0;
     if (exl3_type(t.type, k2)) return true;   // fc and the layers' projections (drafter_load.cpp: exl3_mat, host)
     // the BF16 matrices that load as stored: the codebooks, the selector's and the convolutions' kernel projections
