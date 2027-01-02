@@ -52,6 +52,29 @@ class _Generation(Extension):
         return caller()
 
 
+class _Sandbox(ImmutableSandboxedEnvironment):
+    """The sandbox, quick enough to run over a whole conversation at each call: a message's field is read straight from
+    its dict, where the sandbox would try an attribute first, and the verdict on an attribute is kept by type and name,
+    all it depends on. Names a dict has itself (`items`, `update`) go the sandbox's way."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._safe: dict[tuple[type, str], bool] = {}
+
+    def getattr(self, obj, attribute):
+        if type(obj) is dict and not hasattr(dict, attribute):
+            return obj[attribute] if attribute in obj else self.undefined(obj=obj, name=attribute)
+        return super().getattr(obj, attribute)
+
+    def is_safe_attribute(self, obj, attr, value):
+        safe = self._safe.get((type(obj), attr))
+        if safe is None:
+            safe = super().is_safe_attribute(obj, attr, value)
+            if len(self._safe) < 1024:           # a template can build names from what a client sent
+                self._safe[type(obj), attr] = safe
+        return safe
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the Jinja settings of transformers' apply_chat_template."""
 
@@ -66,8 +89,7 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                            extensions=["jinja2.ext.loopcontrols", _Generation])
+        env = _Sandbox(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _Generation])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = source
@@ -287,11 +309,15 @@ def media_of(messages) -> list[dict]:
             for item in m["content"] if item.get("type") in ("image", "video")]
 
 
+class LateSystemMessage(dict):
+    """A system turn rendered as user for the template, never a user task for adapter routing."""
+
+
 def place_late_system(messages: list[dict], keep: bool) -> list[dict]:
     """System messages after the first keep their role where the model's template takes a system turn anywhere (`keep`,
     Dialect.late_system). Else, and for one that holds pictures, they become user messages in place: merging them into
     the first would change the prompt start and lose the cache."""
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 and not (keep and isinstance(m.get("content"), str))
+    return [LateSystemMessage(m, role="user") if m.get("role") == "system" and i > 0 and not (keep and isinstance(m.get("content"), str))
             else m for i, m in enumerate(messages)]
 
 
@@ -438,8 +464,9 @@ def _split_tool_steps(messages: list[dict]) -> list[dict]:
         m = messages[i]
         i += 1
         calls = m.get("tool_calls") if m.get("role") == "assistant" else None
-        if not isinstance(calls, list) or not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
-            out.append(m)                               # an id that is no string: left for the checks further on
+        if not isinstance(calls, list) or len(calls) < 2 or \
+                not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
+            out.append(m)                               # one call, or an id that is no string: nothing to split
             continue
         steps: list[tuple[str, list[dict]]] = []        # (response mark, its calls in order)
         marked = True
@@ -673,7 +700,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
             if not isinstance(block, dict):
                 raise ValueError("message content blocks must be objects")
             kind = block.get("type")
-            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS or kind == "document":
+            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS \
+                    or kind in ("document", "search_result"):
                 parts.append(block)
             elif kind == "thinking":
                 thought = block.get("thinking")

@@ -96,10 +96,10 @@ class SessionAffinity(test_parallel.PickSlot):
         e = self.engine(3)
         e.claim_slot(0, "s")
         e.claim_slot(2, "s")
-        e._send = lambda line: None
+        e._send = lambda line, **kw: None
         # The same length can be the latest turn of one slot and a shared system prompt of another.
         e._drain_control = lambda *a, **kw: "PMATCH 1 1216:1400 0:0 1216:7000:turn"
-        meet, turns = e._meet(1, born=1)
+        meet, turns = e._meet(1, born=e.gen)
         self.assertEqual(e.pick_slot(meet, 1250, "s", turns=turns), 2)
         self.assertEqual(e.slot_held, [1400, 0, 7000])
         self.assertEqual(e.pick_slot(meet, 1250, "other", turns=turns), 1)
@@ -111,13 +111,13 @@ class SessionAffinity(test_parallel.PickSlot):
         """The engine tells a slot of another adapter as 0:<held>: no prefix to go on from, but a conversation to keep."""
         e = self.engine(3)
         sent = []
-        e._send = sent.append
+        e._send = lambda line, **kw: sent.append(line)
         e._drain_control = lambda *a, **kw: "PMATCH 7 0:9000 0:0 1216:1216"
-        meet, turns = e._meet(7, born=1, adapter="Qwen4%20pi")
+        meet, turns = e._meet(7, born=e.gen, adapter="Qwen4%20pi")
         self.assertEqual((meet, turns, e.slot_held), ([0, 0, 1216], set(), [9000, 0, 1216]))
         self.assertEqual(e.pick_slot(meet, 9100, turns=turns), 2)
         e._drain_control = lambda *a, **kw: "PMATCH 7 0:9000 0:0 0:1216"
-        meet, turns = e._meet(7, born=1)
+        meet, turns = e._meet(7, born=e.gen)
         self.assertEqual(e.pick_slot(meet, 9100, turns=turns), 1)        # the empty one
         self.assertEqual(sent, ["PMATCH 7 adapter=Qwen4%20pi", "PMATCH 7"])
 
@@ -126,13 +126,13 @@ class SessionAffinity(test_parallel.PickSlot):
         # to an empty slot and reads everything again; the server log says so and why.
         e = self.engine(3)
         e.claim_slot(0, "s")
-        e._send = lambda line: None
+        e._send = lambda line, **kw: None
         e._drain_control = lambda *a, **kw: "PMATCH 1 584157:585600 0:0 0:0"
-        meet, turns = e._meet(1, born=1)
+        meet, turns = e._meet(1, born=e.gen)
         self.assertEqual(e.pick_slot(meet, 587182, "s", turns=turns), 1)
         # the engine marks the slot's turn when the prompt keeps the chain's anchor (the user turn's end): it stays
         e._drain_control = lambda *a, **kw: "PMATCH 1 584157:585600:turn 0:0 0:0"
-        meet_t, turns_t = e._meet(1, born=1)
+        meet_t, turns_t = e._meet(1, born=e.gen)
         self.assertEqual(e.pick_slot(meet_t, 587182, "s", turns=turns_t), 0)
         self.assertIsNone(e.slot_choice_note(0, meet_t, 587182, "s", turns_t))
         note = e.slot_choice_note(1, meet, 587182, "s", turns)
@@ -260,6 +260,47 @@ class SessionAffinity(test_parallel.PickSlot):
         # When slot 0 holds a non-matching cached conversation, s1 still takes an unowned slot instead of clobbering it.
         self.hold(e, [[9, 8, 7], [], []])
         self.assertEqual(self.pick(e, [1, 2, 3], session="s1"), 1)
+
+    def test_sessionless_miss_reclaims_an_older_idle_tiny_owned_slot(self):
+        e = self.engine(2)
+        e.slot_owner, e.slot_held, e.slot_used = {0: "old", 1: "old"}, [167, 167], [1.0, 2.0]
+        for tick, (size, meet, held, want, owners) in enumerate((
+            (34638, [0, 0], 34938, 0, {1: "old"}),
+            (36695, [34938, 0], 36795, 0, {1: "old"}),
+            (187299, [0, 0], 187324, 1, {}),
+            (187383, [0, 187324], 187394, 1, {}),
+            (36669, [34938, 0], 36795, 0, {}),
+        ), start=3):
+            slot = e.pick_slot(meet, size)
+            self.assertEqual(slot, want)
+            e.claim_slot(slot, None)
+            e.slot_held[slot], e.slot_used[slot] = held, float(tick)
+            self.assertEqual(e.slot_owner, owners)
+
+        e.claim_slot(1, "old")
+        e.slot_held, e.slot_used = [1337, 167], [2.0, 1.0]
+        self.assertEqual(e.pick_slot([0, 0], 100000), 1)
+        self.assertEqual(e.slot_owner, {1: "old"})
+        for held in ([1336, 167], [500, 0], [187394, 1024]):
+            e.slot_held = list(held)
+            self.assertEqual(e.pick_slot([0, 0], 100000), 0)
+        e.slot_held = [187394, 167]
+        self.assertEqual(e.pick_slot([2400, 0], 100000), 1)
+        self.assertEqual(e.pick_slot([0, 0], 100000, "s3"), 0)
+        self.assertEqual(e.pick_slot([0, 0], 100000, prefer=0), 0)
+        self.assertEqual(e.pick_slot([0, 0], 100000, turns={0}), 0)
+        e.slot_held = [10000, 167]
+        self.assertEqual(e.pick_slot([2400, 0], 100000), 0)
+        e.slot_held, e.slot_cancelled = [187394, 167], [True, False]
+        self.assertEqual(e.pick_slot([0, 0], 100000), 0)
+
+        e3 = self.engine(3)
+        e3.slot_owner, e3.slot_held, e3.slot_used = {1: "old", 2: "old"}, [187394, 167, 50000], [2.0, 1.0, 1.5]
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 1)
+        e3.slot_busy[2] = True
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 0)
+        e3.slot_busy[2], e3.slot_used[2] = False, 2.0
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 0)
 
 
 if __name__ == "__main__":

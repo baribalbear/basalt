@@ -118,7 +118,7 @@ class EngineBatch:
                 handle, meet, epoch, turns = held["handle"], [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet, turns = self._meet(handle, self.gen, adapter) if adapter else self._meet(handle, self.gen)
+                meet, turns = self._meet(handle, held["gen"], adapter) if adapter else self._meet(handle, held["gen"])
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
@@ -473,7 +473,9 @@ class EngineBatch:
                             # Include it in the first admission without delaying a lone request.
                             incoming = (not out and self.info.get("continuous") and self.batch > 1
                                         and self.prompt_lock.locked() and sum(self.slot_busy) == 1)
-                            more = " more=1" if self.waiting or incoming else ""
+                            # A read that gave way does not count: this request's first token comes before its rest.
+                            coming = self.waiting > sum(1 for e in self.wait_lens if e[1])
+                            more = " more=1" if coming or incoming else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._start_read(yielded_read if not out else None)
